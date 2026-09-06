@@ -1,0 +1,13 @@
+{"version": 2, "width": 80, "height": 24, "timestamp": 1788698184, "env": {"SHELL": "/bin/bash", "TERM": "xterm-256color"}}
+[0.005835, "o", "\r\n$ flashfind index /tmp/flashfind-demo/live-indexing/workspace \r\n"]
+[0.012382, "o", "/tmp/flashfind-demo/live-indexing/workspace: indexed 10, skipped 0\r\n\r\nRegistered roots:\r\n        10  /tmp/flashfind-demo/live-indexing/workspace\r\n"]
+[0.717466, "o", "\r\n$ flashfind daemon start --wait \r\n"]
+[0.803629, "o", "FlashFind daemon started (log: /tmp/flashfind-demo/live-indexing/data-home/flashfind/daemon.log)\r\n"]
+[1.507813, "o", "\r\n$ touch /tmp/flashfind-demo/live-indexing/workspace/incoming-report.md\r\n"]
+[2.514508, "o", "\r\n$ flashfind search incoming-report --limit 10 \r\n"]
+[2.55467, "o", "F  /tmp/flashfind-demo/live-indexing/workspace/incoming-report.md\r\n"]
+[3.259284, "o", "\r\n$ mv /tmp/flashfind-demo/live-indexing/workspace/incoming-report.md /tmp/flashfind-demo/live-indexing/workspace/renamed-report.md\r\n"]
+[4.265074, "o", "\r\n$ flashfind search renamed-report --limit 10 \r\n"]
+[4.304023, "o", "F  /tmp/flashfind-demo/live-indexing/workspace/renamed-report.md\r\n"]
+[5.008791, "o", "\r\n$ rm /tmp/flashfind-demo/live-indexing/workspace/renamed-report.md\r\n"]
+[6.014883, "o", "\r\n$ flashfind search renamed-report --limit 10  # no matches after delete\r\n"]

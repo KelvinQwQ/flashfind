@@ -4,6 +4,40 @@
 
 不会读取 NTFS MFT、安装内核驱动或请求管理员/root 权限。它仅索引当前用户可读取的**已登记根目录**，因此在 Windows、macOS、Linux 具有一致、可审计的权限模型；它不会无权限扫描整个系统盘。首次后台启动或执行不带路径的 `flashfind index` 时，默认根目录是当前用户主目录。
 
+## 终端演示
+
+下面的录像由仓库脚本在独立的 `/tmp/flashfind-demo` 测试目录中自动生成。录像不会读取或展示本机 home、项目目录或用户文件；每次录制使用独立 `XDG_DATA_HOME`，结束后会停止临时 daemon 并删除 fixture。
+
+### Unicode 与组合查询
+
+<details open>
+<summary>打开真实 TUI，自动输入中文查询并即时显示高亮结果</summary>
+
+![FlashFind search demo](docs/assets/search-demo.svg)
+
+原始录像：[`docs/demos/search.cast`](docs/demos/search.cast)
+</details>
+
+### 守护进程状态
+
+<details>
+<summary>查看 daemon 健康状态、监听 root、overflow 与 queue-rescan 指标</summary>
+
+![FlashFind daemon status demo](docs/assets/daemon-status.svg)
+
+原始录像：[`docs/demos/daemon-status.cast`](docs/demos/daemon-status.cast)
+</details>
+
+### 实时索引更新
+
+<details>
+<summary>文件 create、rename、delete 后搜索结果自动同步</summary>
+
+![FlashFind live indexing demo](docs/assets/live-indexing.svg)
+
+原始录像：[`docs/demos/live-indexing.cast`](docs/demos/live-indexing.cast)
+</details>
+
 详细文档：
 
 - [架构](docs/architecture.md)
@@ -173,3 +207,21 @@ cargo fmt -- --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+## 重新生成终端演示
+
+演示录像的原始 asciinema 文件和 README 使用的 SVG 预览均纳入版本控制：
+
+```text
+docs/demos/*.cast
+docs/assets/*.svg
+```
+
+生成脚本只会创建并删除 `/tmp/flashfind-demo` 下的 fixture；它不会索引 `$HOME`，也不会连接或停止正常用户数据目录中的 daemon。先构建 release binary，并提供 `asciinema` 与 Node.js/npx：
+
+```bash
+cargo build --release
+python3 scripts/record_demos.py --asciinema /path/to/asciinema
+```
+
+脚本会重新录制 Unicode/组合查询、daemon 状态和 create/rename/delete 实时索引三段演示，并覆盖对应的 `.cast`、`.svg` 文件。

@@ -1,0 +1,11 @@
+{"version": 2, "width": 80, "height": 24, "timestamp": 1788698179, "env": {"SHELL": "/bin/bash", "TERM": "xterm-256color"}}
+[0.004412, "o", "\r\n$ flashfind index /tmp/flashfind-demo/daemon-status/workspace \r\n"]
+[0.011596, "o", "/tmp/flashfind-demo/daemon-status/workspace: indexed 10, skipped 0\r\n\r\nRegistered roots:\r\n        10  /tmp/flashfind-demo/daemon-status/workspace\r\n"]
+[0.716213, "o", "\r\n$ flashfind daemon start --wait \r\n"]
+[0.801328, "o", "FlashFind daemon started (log: /tmp/flashfind-demo/daemon-status/data-home/flashfind/daemon.log)\r\n"]
+[1.505865, "o", "\r\n$ flashfind daemon status \r\n"]
+[1.526115, "o", "daemon: running (pid 178009)\r\nprotocol: 6\r\nversion: 0.1.16\r\ncompatible: yes\r\nwatcher: healthy (roots 1, overflows 0, queue rescans 0)\r\ninitial watch setup: 0 ms\r\nendpoint: 127.0.0.1:37971\r\nlog: /tmp/flashfind-demo/daemon-status/data-home/flashfind/daemon.log\r\n"]
+[2.230167, "o", "\r\n$ flashfind roots \r\n"]
+[2.232103, "o", "        10  /tmp/flashfind-demo/daemon-status/workspace\r\n"]
+[2.936438, "o", "\r\n$ flashfind daemon logs --lines 8 \r\n"]
+[2.938128, "o", "FlashFind daemon listening on 127.0.0.1:37971 (pid 178009)\r\n"]
