@@ -1,9 +1,11 @@
-# FlashFind v0.1.13
+# FlashFind v0.1.14
 
 本次发布将 watcher、daemon 生命周期和高频文件更新路径提升为可观测、可恢复的生产级实现。
 
 ## 主要改进
 
+- 终端依赖升级至 `ratatui 0.30.2` / `crossterm 0.29`，将传递 `lru` 升级至 `0.18.4` 并移除未维护的 `paste`。
+- CI 在 quick integration 前构建 release binary；security workflow 具备 RustSec Check Run 所需权限。
 - 每个数据目录使用独立的动态 loopback IPC endpoint；不同 `XDG_DATA_HOME` 可同时运行 daemon，不再争抢固定端口。
 - 新增 daemon 管理：
 
@@ -36,10 +38,10 @@ integration suite:           7/7 passed
 
 | 平台 | CPU 架构 | 文件 |
 |---|---|---|
-| Linux | x86_64（Intel/AMD 64-bit） | `flashfind-v0.1.13-linux-x86_64.tar.gz` |
-| Linux | aarch64（ARM64） | `flashfind-v0.1.13-linux-aarch64.tar.gz` |
-| Windows | x86_64（Intel/AMD 64-bit） | `flashfind-v0.1.13-windows-x86_64.zip` |
-| Windows | aarch64（ARM64） | `flashfind-v0.1.13-windows-aarch64.zip` |
+| Linux | x86_64（Intel/AMD 64-bit） | `flashfind-v0.1.14-linux-x86_64.tar.gz` |
+| Linux | aarch64（ARM64） | `flashfind-v0.1.14-linux-aarch64.tar.gz` |
+| Windows | x86_64（Intel/AMD 64-bit） | `flashfind-v0.1.14-windows-x86_64.zip` |
+| Windows | aarch64（ARM64） | `flashfind-v0.1.14-windows-aarch64.zip` |
 
 每个归档旁附有 `.sha256` 校验文件。升级后请执行：
 

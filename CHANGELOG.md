@@ -2,6 +2,18 @@
 
 All notable changes to FlashFind are documented in this file.
 
+## [0.1.14] - 2026-09-06
+
+### Security
+
+- Upgraded the terminal stack to `ratatui 0.30.2` and `crossterm 0.29`, replacing transitive `lru 0.12.5` with `lru 0.18.4` and removing unmaintained `paste`.
+- Expanded the checked license allowlist for existing CC0-1.0 and MPL-2.0 transitive dependencies.
+
+### Fixed
+
+- Build the release binary before CI runs the quick daemon integration suite.
+- Grant the security workflow Check Run permission required by `rustsec/audit-check`.
+
 ## [0.1.13] - 2026-09-05
 
 ### Fixed
