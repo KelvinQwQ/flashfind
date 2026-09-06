@@ -17,6 +17,8 @@ jobs:
         with:
           toolchain: 1.97.1
           components: rustfmt, clippy
+      - name: Build release binary for validation
+        run: cargo build --release --locked
       - name: Full daemon integration suite
         run: ./scripts/integration_test.py
       - name: Event latency benchmark

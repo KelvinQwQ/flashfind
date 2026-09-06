@@ -2,6 +2,12 @@
 
 All notable changes to FlashFind are documented in this file.
 
+## [0.1.15] - 2026-09-06
+
+### Fixed
+
+- Build the release binary before nightly full integration and benchmark validation.
+
 ## [0.1.14] - 2026-09-06
 
 ### Security
