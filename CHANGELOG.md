@@ -2,7 +2,11 @@
 
 All notable changes to FlashFind are documented in this file.
 
-## [0.1.15] - 2026-09-06
+## [0.1.16] - 2026-09-06
+
+### Added
+
+- Nightly latency benchmarks now emit and upload a persistent JSON report with raw samples, summary percentiles, and index-consistency counts.
 
 ### Fixed
 

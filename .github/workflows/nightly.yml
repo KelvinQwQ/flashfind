@@ -22,10 +22,10 @@ jobs:
       - name: Full daemon integration suite
         run: ./scripts/integration_test.py
       - name: Event latency benchmark
-        run: ./scripts/benchmark_event_updates.py --iterations 5
+        run: ./scripts/benchmark_event_updates.py --iterations 5 --json-output "$RUNNER_TEMP/flashfind-event-benchmark.json"
       - name: Upload benchmark report
         uses: actions/upload-artifact@v4
         with:
           name: nightly-benchmark-output
-          path: /tmp/flashfind-event-*/daemon.log
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/flashfind-event-benchmark.json
+          if-no-files-found: error

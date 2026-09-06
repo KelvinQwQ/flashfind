@@ -13,6 +13,7 @@ visible, avoiding CLI startup/IPC time in the primary measurement.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sqlite3
@@ -112,6 +113,9 @@ def main() -> int:
     )
     parser.add_argument("--keep", action="store_true", help="do not delete benchmark files")
     parser.add_argument(
+        "--json-output", type=Path, default=None, help="write the measured summary and samples to this JSON file"
+    )
+    parser.add_argument(
         "--iterations", type=int, default=5, help="samples per operation/depth (default: 5)"
     )
     args = parser.parse_args()
@@ -207,11 +211,35 @@ def main() -> int:
             raise RuntimeError(
                 f"index count changed after balanced operations: initial={initial_entries}, final={final_entries}"
             )
+        summary = {
+            "iterations": args.iterations,
+            "seed_entries": expected_seed_entries,
+            "initial_entries": initial_entries,
+            "final_entries": final_entries,
+            "operations": [
+                {"operation": operation, "depth": depth, "milliseconds": elapsed}
+                for operation, depth, elapsed in results
+            ],
+            "latency_milliseconds": {
+                "count": len(all_latencies),
+                "min": min(all_latencies),
+                "median": median(all_latencies),
+                "p95": percentile(all_latencies, 0.95),
+                "max": max(all_latencies),
+            },
+        }
         print(
-            f"\nsummary: n={len(all_latencies)}, min={min(all_latencies):.2f} ms, "
-            f"median={median(all_latencies):.2f} ms, p95={percentile(all_latencies, 0.95):.2f} ms, "
-            f"max={max(all_latencies):.2f} ms; final entries={final_entries} (unchanged)"
+            f"\nsummary: n={summary['latency_milliseconds']['count']}, "
+            f"min={summary['latency_milliseconds']['min']:.2f} ms, "
+            f"median={summary['latency_milliseconds']['median']:.2f} ms, "
+            f"p95={summary['latency_milliseconds']['p95']:.2f} ms, "
+            f"max={summary['latency_milliseconds']['max']:.2f} ms; "
+            f"final entries={final_entries} (unchanged)"
         )
+        if args.json_output is not None:
+            args.json_output.parent.mkdir(parents=True, exist_ok=True)
+            args.json_output.write_text(json.dumps(summary, indent=2) + "\n")
+            print(f"benchmark JSON: {args.json_output}")
         if log.read_text():
             print(f"\ndaemon log:\n{log.read_text()}")
         return 0
