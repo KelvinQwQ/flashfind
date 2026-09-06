@@ -158,7 +158,7 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --locked
           cargo cyclonedx --format json --override-filename flashfind-${GITHUB_REF_NAME}-sbom
-          bom="$(find . -path './release-assets' -prune -o -name '*.cdx.json' -print -quit)"
+          bom="$(find . -path './release-assets' -prune -o -name "flashfind-${GITHUB_REF_NAME}-sbom.json" -print -quit)"
           test -n "$bom"
           cp "$bom" "release-assets/flashfind-${GITHUB_REF_NAME}-sbom.cdx.json"
       - name: Verify checksums exist for every archive

@@ -2,6 +2,12 @@
 
 All notable changes to FlashFind are documented in this file.
 
+## [0.1.13] - 2026-09-05
+
+### Fixed
+
+- Release SBOM collection now uses the actual `.json` filename emitted by cargo-cyclonedx.
+
 ## [0.1.12] - 2026-09-05
 
 ### Fixed
