@@ -217,11 +217,12 @@ docs/demos/*.cast
 docs/assets/*.svg
 ```
 
-生成脚本只会创建并删除 `/tmp/flashfind-demo` 下的 fixture；它不会索引 `$HOME`，也不会连接或停止正常用户数据目录中的 daemon。先构建 release binary，并提供 `asciinema` 与 Node.js/npx：
+生成脚本只会创建并删除 `/tmp/flashfind-demo` 下的 fixture；它不会索引 `$HOME`，也不会连接或停止正常用户数据目录中的 daemon。先构建 release binary，并在同一个隔离 Python 环境中提供 `asciinema` 与 `pyte`：
 
 ```bash
 cargo build --release
-python3 scripts/record_demos.py --asciinema /path/to/asciinema
+/path/to/python -m pip install asciinema pyte
+/path/to/python scripts/record_demos.py --asciinema /path/to/asciinema
 ```
 
 脚本会重新录制 Unicode/组合查询、daemon 状态和 create/rename/delete 实时索引三段演示，并覆盖对应的 `.cast`、`.svg` 文件。
