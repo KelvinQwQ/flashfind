@@ -18,3 +18,7 @@ index.sqlite3
 index.sqlite3-shm
 index.sqlite3-wal
 ipc.token
+
+# Python bytecode from the helper scripts
+__pycache__/
+*.pyc
