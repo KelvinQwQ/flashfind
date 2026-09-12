@@ -1,0 +1,266 @@
+//! Daemon lifecycle: pid/endpoint files, log rotation, and start/stop/status.
+
+use anyhow::{bail, Context, Result};
+use flashfind::data_dir;
+use flashfind::protocol::{Request, Response, IPC_PROTOCOL_VERSION};
+use std::fs;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::client::{daemon_endpoint, daemon_is_listening, daemon_status_response, send_request};
+
+pub(crate) const DAEMON_LOG_NAME: &str = "daemon.log";
+pub(crate) const DAEMON_PID_NAME: &str = "daemon.pid";
+pub(crate) const DAEMON_ENDPOINT_NAME: &str = "daemon.addr";
+const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+pub(crate) struct DaemonPidFile {
+    pid_path: PathBuf,
+    endpoint_path: PathBuf,
+}
+
+impl DaemonPidFile {
+    pub(crate) fn create(endpoint: std::net::SocketAddr) -> Result<Self> {
+        let directory = data_dir()?;
+        fs::create_dir_all(&directory)?;
+        let pid_path = directory.join(DAEMON_PID_NAME);
+        let endpoint_path = directory.join(DAEMON_ENDPOINT_NAME);
+        let temporary_endpoint =
+            directory.join(format!("{DAEMON_ENDPOINT_NAME}.{}", std::process::id()));
+        fs::write(&pid_path, std::process::id().to_string())?;
+        fs::write(&temporary_endpoint, endpoint.to_string())?;
+        fs::rename(&temporary_endpoint, &endpoint_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Self {
+            pid_path,
+            endpoint_path,
+        })
+    }
+}
+
+impl Drop for DaemonPidFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.pid_path);
+        let _ = fs::remove_file(&self.endpoint_path);
+    }
+}
+
+pub(crate) fn daemon_log_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join(DAEMON_LOG_NAME))
+}
+
+pub(crate) fn daemon_pid() -> Option<u32> {
+    fs::read_to_string(data_dir().ok()?.join(DAEMON_PID_NAME))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub(crate) fn daemon_status() -> Result<()> {
+    match daemon_status_response() {
+        Ok((protocol, version, watcher)) => {
+            let compatible =
+                protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION");
+            println!(
+                "daemon: running{}\nprotocol: {protocol}\nversion: {version}",
+                daemon_pid()
+                    .map(|pid| format!(" (pid {pid})"))
+                    .unwrap_or_default()
+            );
+            println!("compatible: {}", if compatible { "yes" } else { "no" });
+            println!(
+                "watcher: {} (roots {}, overflows {}, queue rescans {})",
+                watcher.state,
+                watcher.watched_roots,
+                watcher.overflow_recoveries,
+                watcher.queue_rescans
+            );
+            if let Some(root) = watcher.initializing_root {
+                println!("initializing root: {root}");
+            }
+            if let Some(watch_ms) = watcher.initial_watch_ms {
+                println!("initial watch setup: {watch_ms} ms");
+            }
+            if let Some(recovery_ms) = watcher.last_recovery_ms {
+                println!("last overflow recovery: {recovery_ms} ms");
+            }
+            println!("endpoint: {}", daemon_endpoint()?);
+            if let Some(last_event) = watcher.last_event_unix_ms {
+                println!("last event unix ms: {last_event}");
+            }
+            if let Some(error) = watcher.last_error {
+                println!("watcher error: {error}");
+            }
+            println!("log: {}", daemon_log_path()?.display());
+            Ok(())
+        }
+        Err(error) if daemon_is_listening() => {
+            println!("daemon: listening but incompatible or unresponsive");
+            println!("compatible: no");
+            println!("log: {}", daemon_log_path()?.display());
+            eprintln!("status request failed: {error:#}");
+            Ok(())
+        }
+        Err(_) => {
+            println!("daemon: stopped");
+            println!("log: {}", daemon_log_path()?.display());
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {
+    match daemon_status_response() {
+        Ok((protocol, version, _)) => {
+            if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") {
+                println!("FlashFind daemon is already running");
+                return Ok(());
+            }
+            bail!("an incompatible daemon is listening for this data directory (protocol {protocol}, version {version}); stop it before starting this version")
+        }
+        Err(_) if daemon_is_listening() => {
+            bail!("an older or unresponsive daemon is listening for this data directory; stop that process before starting this version")
+        }
+        Err(_) => {}
+    }
+    let executable = std::env::current_exe().context("could not locate FlashFind executable")?;
+    let directory = data_dir()?;
+    fs::create_dir_all(&directory)?;
+    let log_path = directory.join(DAEMON_LOG_NAME);
+    rotate_daemon_log(&log_path)?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("could not open daemon log {}", log_path.display()))?;
+    let mut command = ProcessCommand::new(executable);
+    command.arg("daemon").arg("run");
+    for root in roots {
+        command.arg("--root").arg(root);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .context("could not start background daemon")?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(80));
+        if let Ok((protocol, version, watcher)) = daemon_status_response() {
+            if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") {
+                match watcher.state.as_str() {
+                    "healthy" => {
+                        println!("FlashFind daemon started (log: {})", log_path.display());
+                        return Ok(());
+                    }
+                    "failed" => bail!(
+                        "FlashFind daemon watcher failed during startup: {}; inspect {}",
+                        watcher.last_error.unwrap_or_else(|| "unknown error".into()),
+                        log_path.display()
+                    ),
+                    _ if !wait_ready => {
+                        println!(
+                            "FlashFind daemon started; watcher is initializing (log: {})",
+                            log_path.display()
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    bail!(
+        "FlashFind daemon watcher did not become ready within 30 seconds; inspect {}",
+        log_path.display()
+    )
+}
+
+pub(crate) fn stop_daemon() -> Result<()> {
+    match send_request(Request::Shutdown) {
+        Ok(Response::Ok(_)) => {}
+        Ok(Response::Error(error)) => bail!(error),
+        Ok(_) => bail!("unexpected daemon shutdown response"),
+        Err(error) => {
+            if daemon_is_listening() {
+                bail!("a daemon is listening for this data directory but does not support managed shutdown; stop its process manually, then run `flashfind daemon start` ({error:#})")
+            }
+            if daemon_pid().is_some() {
+                bail!("could not contact managed daemon for shutdown: {error:#}")
+            }
+            println!("FlashFind daemon is not running");
+            return Ok(());
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(40));
+        if daemon_status_response().is_err() {
+            println!("FlashFind daemon stopped");
+            return Ok(());
+        }
+    }
+    bail!("daemon acknowledged shutdown but is still listening")
+}
+
+pub(crate) fn rotate_daemon_log(path: &Path) -> Result<()> {
+    rotate_log_if_oversized(path, DAEMON_LOG_MAX_BYTES)
+}
+
+pub(crate) fn rotate_log_if_oversized(path: &Path, max_bytes: u64) -> Result<()> {
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() >= max_bytes) {
+        let previous = path.with_extension("log.1");
+        let _ = fs::remove_file(&previous);
+        fs::rename(path, previous)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn print_daemon_log(lines: usize, follow: bool) -> Result<()> {
+    let path = daemon_log_path()?;
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("no daemon log yet: {}", path.display());
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let lines = lines.max(1);
+    let output = contents.lines().rev().take(lines).collect::<Vec<_>>();
+    for line in output.into_iter().rev() {
+        println!("{line}");
+    }
+    if !follow {
+        return Ok(());
+    }
+    let mut offset = contents.len() as u64;
+    loop {
+        thread::sleep(Duration::from_millis(250));
+        let length = fs::metadata(&path)?.len();
+        if length < offset {
+            offset = 0; // daemon restarted and rotated/truncated the log
+        }
+        if length == offset {
+            continue;
+        }
+        let mut file = fs::File::open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut appended = String::new();
+        file.read_to_string(&mut appended)?;
+        print!("{appended}");
+        io::stdout().flush()?;
+        offset = length;
+    }
+}
