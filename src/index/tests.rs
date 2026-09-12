@@ -1,0 +1,341 @@
+//! Index tests shared across the schema, scan, and search submodules.
+
+use super::query::parse_expression;
+use super::scan::unix_seconds;
+use super::schema::grams;
+use super::search::{
+    glob_matches_compiled, like_contains_pattern, longest_literal, pure_glob_shape,
+};
+use super::*;
+use rusqlite::{params, Connection};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn makes_overlapping_trigrams() {
+    assert_eq!(grams("flash"), "g666c61 g6c6173 g617368");
+}
+
+#[test]
+fn matches_unicode_globs_and_extracts_an_anchor() {
+    assert!(glob_matches_compiled(
+        &"*.pdf".chars().collect::<Vec<_>>(),
+        "季度报告.pdf"
+    ));
+    assert!(glob_matches_compiled(
+        &"项目?告.*".chars().collect::<Vec<_>>(),
+        "项目报告.md"
+    ));
+    assert!("季度报告.pdf".contains("报告"));
+    assert!(!glob_matches_compiled(
+        &"a?c".chars().collect::<Vec<_>>(),
+        "ac"
+    ));
+    assert_eq!(longest_literal("*.tar?gz"), ".tar");
+    assert_eq!(pure_glob_shape("*??"), Some((2, true)));
+    assert_eq!(pure_glob_shape("?"), Some((1, false)));
+    assert_eq!(like_contains_pattern("100%_done"), "%100\\%\\_done%");
+}
+
+#[test]
+fn parses_and_before_or_with_quoted_terms() {
+    assert_eq!(
+        parse_expression("report & \"quarterly final\" | invoice").unwrap(),
+        vec![
+            vec!["report".to_owned(), "quarterly final".to_owned()],
+            vec!["invoice".to_owned()],
+        ]
+    );
+    assert!(parse_expression("report | ").is_err());
+}
+
+#[test]
+fn migrates_old_path_gram_index_to_name_only_index() {
+    let database = std::env::temp_dir().join(format!(
+        "flashfind-migration-test-{}-{}.sqlite",
+        std::process::id(),
+        unix_seconds(SystemTime::now()).unwrap_or_default()
+    ));
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE files (
+                id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_folded TEXT NOT NULL,
+                name TEXT NOT NULL, name_folded TEXT NOT NULL, grams TEXT NOT NULL,
+                kind TEXT NOT NULL, size INTEGER NOT NULL, modified INTEGER, root TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE file_grams USING fts5(
+                grams, tokenize='unicode61', content='files', content_rowid='id'
+            );
+            CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
+                INSERT INTO file_grams(rowid, grams) VALUES (new.id, new.grams);
+            END;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO files(path, path_folded, name, name_folded, grams, kind, size, root)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'directory', 0, ?6)",
+            params![
+                "/root/report-dir",
+                "/root/report-dir",
+                "report-dir",
+                "report-dir",
+                grams("/root/report-dir"),
+                "/root"
+            ],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO files(path, path_folded, name, name_folded, grams, kind, size, root)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'file', 0, ?6)",
+            params![
+                "/root/report-dir/unrelated.txt",
+                "/root/report-dir/unrelated.txt",
+                "unrelated.txt",
+                "unrelated.txt",
+                grams("/root/report-dir/unrelated.txt"),
+                "/root"
+            ],
+        )
+        .unwrap();
+    drop(connection);
+    let mut index = Index::open(&database).unwrap();
+    let results = index.search("report", 10).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path, PathBuf::from("/root/report-dir"));
+    // The key regression: a migrated old `grams NOT NULL` table must now
+    // accept newly indexed entries instead of marking every path skipped.
+    let directory = std::env::temp_dir().join(format!(
+        "flashfind-post-migration-{}-{}",
+        std::process::id(),
+        unix_seconds(SystemTime::now()).unwrap_or_default()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("new-report.txt"), "x").unwrap();
+    assert_eq!(index.index_root(&directory).unwrap().skipped, 0);
+    assert!(index
+        .search("new-report", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("new-report.txt")));
+    let _ = fs::remove_dir_all(directory);
+    let _ = fs::remove_file(database);
+}
+
+#[test]
+fn migrates_transitional_name_column_with_old_fts_column() {
+    let database = std::env::temp_dir().join(format!(
+        "flashfind-transition-test-{}-{}.sqlite",
+        std::process::id(),
+        unix_seconds(SystemTime::now()).unwrap_or_default()
+    ));
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE files (
+                id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_folded TEXT NOT NULL,
+                name TEXT NOT NULL, name_folded TEXT NOT NULL, name_grams TEXT NOT NULL,
+                kind TEXT NOT NULL, size INTEGER NOT NULL, modified INTEGER, root TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE file_grams USING fts5(
+                grams, tokenize='unicode61', content='files', content_rowid='id'
+            );",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO files(path, path_folded, name, name_folded, name_grams, kind, size, root)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'file', 0, ?6)",
+            params![
+                "/root/needle.txt",
+                "/root/needle.txt",
+                "needle.txt",
+                "needle.txt",
+                grams("needle.txt"),
+                "/root"
+            ],
+        )
+        .unwrap();
+    drop(connection);
+    let index = Index::open(&database).unwrap();
+    assert_eq!(index.search("needle", 10).unwrap().len(), 1);
+    let _ = fs::remove_file(database);
+}
+
+#[test]
+fn pages_results_and_reports_root_entry_count() {
+    let mut index = Index::open(":memory:").unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "flashfind-page-test-{}-{}",
+        std::process::id(),
+        unix_seconds(SystemTime::now()).unwrap_or_default()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    for number in 0..7 {
+        fs::write(dir.join(format!("page-{number}.txt")), "x").unwrap();
+    }
+    index.index_root(&dir).unwrap();
+    let first = index.search_expression_page("page", 0, 3).unwrap();
+    assert_eq!(first.results.len(), 3);
+    assert!(first.has_more);
+    let second = index.search_expression_page("page", 3, 3).unwrap();
+    assert_eq!(second.results.len(), 3);
+    assert!(second.has_more);
+    let roots = index.root_summaries().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].entries, 8); // root directory plus seven files
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn search_uses_case_folded_substring() {
+    let mut index = Index::open(":memory:").unwrap();
+    let dir = std::env::temp_dir().join(format!("flashfind-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Résumé-Report.txt"), "x").unwrap();
+    fs::write(dir.join("项目报告.md"), "x").unwrap();
+    fs::create_dir_all(dir.join("report-directory")).unwrap();
+    fs::write(dir.join("report-directory").join("unrelated.txt"), "x").unwrap();
+    index.index_root(&dir).unwrap();
+    assert!(index
+        .search("report", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("Résumé-Report.txt")));
+    assert!(index
+        .search("项目报", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("项目报告.md")));
+    assert!(index
+        .search("*.txt", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("Résumé-Report.txt")));
+    let directory_matches = index.search("report-directory", 10).unwrap();
+    assert_eq!(directory_matches.len(), 1);
+    assert!(directory_matches[0].path.ends_with("report-directory"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn removes_only_the_requested_directory_subtree() {
+    let root = std::env::temp_dir().join(format!("flashfind-subtree-range-{}", std::process::id()));
+    let target = root.join("tree");
+    let sibling = root.join("tree2");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(target.join("literal_%_name.txt"), "x").unwrap();
+    fs::write(sibling.join("keep.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    index.refresh_subtree(&target, &root).unwrap();
+    assert!(index.search("literal", 10).unwrap().is_empty());
+    assert!(index
+        .search("keep", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("tree2/keep.txt")));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn refreshes_multiple_files_in_one_batch() {
+    let root = std::env::temp_dir().join(format!("flashfind-batch-test-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let changed = root.join("changed.txt");
+    let removed = root.join("removed.txt");
+    fs::write(&changed, "x").unwrap();
+    fs::write(&removed, "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    fs::write(&changed, "updated").unwrap();
+    fs::remove_file(&removed).unwrap();
+    index
+        .refresh_paths(vec![changed.clone(), removed.clone()], &root)
+        .unwrap();
+    assert_eq!(
+        index
+            .search("changed", 10)
+            .unwrap()
+            .into_iter()
+            .find(|result| result.path == changed)
+            .unwrap()
+            .size,
+        7
+    );
+    assert!(index.search("removed", 10).unwrap().is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn rejects_overlapping_index_roots() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-overlap-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let child = root.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    assert!(index.index_root(&root).is_ok());
+    assert!(index.index_root(&child).is_err());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn refreshes_a_deep_directory_subtree_without_rebuilding_its_root() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-subtree-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let parent = root.join("one/two/three/four");
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(root.join("unrelated-keep.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+
+    let added = parent.join("added-tree");
+    fs::create_dir_all(added.join("nested/deeper")).unwrap();
+    fs::write(added.join("nested/deeper/needle.txt"), "x").unwrap();
+    let stats = index.refresh_subtree(&added, &root).unwrap();
+    assert_eq!(stats.indexed, 4); // directory, nested, deeper, and file
+    assert!(index
+        .search("needle", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("added-tree/nested/deeper/needle.txt")));
+
+    let renamed = parent.join("renamed-tree");
+    fs::rename(&added, &renamed).unwrap();
+    // Rename notifications can arrive as independent old/new paths.
+    index.refresh_subtree(&added, &root).unwrap();
+    index.refresh_subtree(&renamed, &root).unwrap();
+    let results = index.search("needle", 10).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0]
+        .path
+        .ends_with("renamed-tree/nested/deeper/needle.txt"));
+    assert!(index
+        .search("unrelated-keep", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("unrelated-keep.txt")));
+
+    fs::remove_dir_all(&renamed).unwrap();
+    index.refresh_subtree(&renamed, &root).unwrap();
+    assert!(index.search("needle", 10).unwrap().is_empty());
+    let _ = fs::remove_dir_all(root);
+}

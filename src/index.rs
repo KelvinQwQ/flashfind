@@ -1,0 +1,224 @@
+//! The per-user file index.
+//!
+//! Submodules split by concern: `schema` owns SQLite DDL and migrations,
+//! `scan` owns bulk indexing and incremental refresh, `search` owns query
+//! execution, and `query` owns expression parsing.
+
+mod query;
+mod scan;
+mod schema;
+mod search;
+
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::{APP_NAME, APP_ORGANIZATION, APP_QUALIFIER};
+
+pub(crate) const SCAN_CHANNEL_CAPACITY: usize = 4_096;
+
+pub(crate) const INSERT_SQL: &str = r#"
+    INSERT INTO files(path, name, name_folded, kind, size, modified, root)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+impl Kind {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        let kind = meta.file_type();
+        if kind.is_dir() {
+            Self::Directory
+        } else if kind.is_symlink() {
+            Self::Symlink
+        } else if kind.is_file() {
+            Self::File
+        } else {
+            Self::Other
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub size: u64,
+    pub modified: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IndexStats {
+    pub indexed: u64,
+    pub skipped: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedRoot {
+    pub path: PathBuf,
+    pub entries: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub results: Vec<SearchResult>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseStats {
+    pub database_bytes: u64,
+    pub wal_bytes: u64,
+    pub free_pages: u64,
+    pub page_count: u64,
+}
+
+pub struct Index {
+    connection: Connection,
+    database_path: PathBuf,
+    excluded_data_dir: Option<PathBuf>,
+}
+
+impl Index {
+    /// Opens the per-user index. Its default location is platform appropriate:
+    /// `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS,
+    /// and `$XDG_DATA_HOME` / `~/.local/share` on Linux.
+    pub fn open_default() -> Result<Self> {
+        let dirs = ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
+            .context("could not determine an application data directory")?;
+        let data_dir = dirs.data_local_dir().to_path_buf();
+        fs::create_dir_all(&data_dir).context("could not create index directory")?;
+        Self::open_with_excluded_data_dir(data_dir.join("index.sqlite3"), Some(data_dir))
+    }
+
+    pub fn open(database: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_excluded_data_dir(database, None)
+    }
+
+    fn open_with_excluded_data_dir(
+        database: impl AsRef<Path>,
+        excluded_data_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let database_path = database.as_ref().to_path_buf();
+        let mut connection =
+            Connection::open(&database_path).context("could not open SQLite index")?;
+        // Set this before any write-capable PRAGMA/schema operation. Concurrent
+        // CLI clients can all open a fresh database at once; WAL setup must wait
+        // for the first connection rather than immediately returning BUSY.
+        connection.busy_timeout(std::time::Duration::from_secs(3))?;
+        let wal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match connection.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => break,
+                Err(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        && std::time::Instant::now() < wal_deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error).context("could not enable SQLite WAL mode"),
+            }
+        }
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
+        schema::initialize(&mut connection)?;
+        Ok(Self {
+            connection,
+            database_path,
+            excluded_data_dir,
+        })
+    }
+
+    /// Path of the SQLite database backing this index. For an index opened
+    /// with [`Self::open_default`], its parent is the daemon data directory;
+    /// the watcher ignores events below that directory to avoid reacting to
+    /// its own SQLite `-wal` and `-shm` writes.
+    pub fn database_path(&self) -> &Path {
+        &self.database_path
+    }
+
+    pub fn database_stats(&self) -> Result<DatabaseStats> {
+        let database_bytes = fs::metadata(&self.database_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", self.database_path.display()));
+        let wal_bytes = fs::metadata(wal_path).map(|meta| meta.len()).unwrap_or(0);
+        Ok(DatabaseStats {
+            database_bytes,
+            wal_bytes,
+            free_pages: self
+                .connection
+                .query_row("PRAGMA freelist_count", [], |row| row.get(0))?,
+            page_count: self
+                .connection
+                .query_row("PRAGMA page_count", [], |row| row.get(0))?,
+        })
+    }
+
+    /// Safely folds committed WAL pages into the main database and truncates
+    /// the WAL if no reader holds an old snapshot.
+    pub fn checkpoint(&self) -> Result<DatabaseStats> {
+        let _: (i64, i64, i64) =
+            self.connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        self.database_stats()
+    }
+
+    /// Rewrites the database into a dense file. Call only while the daemon is
+    /// stopped; SQLite VACUUM requires an exclusive write lock.
+    pub fn compact(&self) -> Result<DatabaseStats> {
+        self.checkpoint()?;
+        self.connection.execute_batch("VACUUM")?;
+        self.checkpoint()
+    }
+
+    pub fn indexed_roots(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .root_summaries()?
+            .into_iter()
+            .map(|root| root.path)
+            .collect())
+    }
+
+    /// Lists every registered root, including empty roots. A zero count means
+    /// the root is registered but currently has no readable indexed entries.
+    pub fn root_summaries(&self) -> Result<Vec<IndexedRoot>> {
+        let mut statement = self.connection.prepare(
+            "SELECT r.root, COUNT(f.id)
+             FROM roots r LEFT JOIN files f ON f.root = r.root
+             GROUP BY r.root ORDER BY r.root",
+        )?;
+        let roots = statement
+            .query_map([], |row| {
+                Ok(IndexedRoot {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    entries: row.get::<_, i64>(1)? as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(roots)
+    }
+}

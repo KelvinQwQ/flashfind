@@ -1,0 +1,328 @@
+//! Bulk root indexing and incremental refresh after filesystem events.
+
+use anyhow::{bail, Result};
+use ignore::WalkBuilder;
+use rusqlite::{params, Transaction};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::search::fold;
+use super::{Index, IndexStats, Kind, INSERT_SQL, SCAN_CHANNEL_CAPACITY};
+
+impl Index {
+    /// Rebuilds one root atomically. Traversal uses `ignore`'s parallel walker;
+    /// inaccessible children are skipped rather than aborting the whole index.
+    pub fn index_root(&mut self, root: impl AsRef<Path>) -> Result<IndexStats> {
+        let root = absolute_normalized(root.as_ref())?;
+        if !root.is_dir() {
+            bail!("index root is not a directory: {}", root.display());
+        }
+        self.ensure_root_is_nonoverlapping(&root)?;
+        let root_text = path_text(&root);
+        self.connection.execute(
+            "INSERT OR IGNORE INTO roots(root, added) VALUES (?1, ?2)",
+            params![root_text, unix_seconds(SystemTime::now())],
+        )?;
+        let (sender, receiver) = mpsc::sync_channel(SCAN_CHANNEL_CAPACITY);
+        let walk_root = root.clone();
+        let excluded_data_dir = self.excluded_data_dir.clone();
+        let worker_sender = sender.clone();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut builder = WalkBuilder::new(walk_root);
+                builder
+                    .hidden(false)
+                    .ignore(false)
+                    .git_ignore(false)
+                    .git_global(false)
+                    .git_exclude(false)
+                    .follow_links(false);
+                if let Some(excluded_data_dir) = excluded_data_dir {
+                    builder
+                        .filter_entry(move |entry| !entry.path().starts_with(&excluded_data_dir));
+                }
+                builder.build_parallel().run(|| {
+                    let sender = worker_sender.clone();
+                    Box::new(move |entry| {
+                        if let Ok(entry) = entry {
+                            let _ = sender.send(entry.into_path());
+                        }
+                        ignore::WalkState::Continue
+                    })
+                });
+            });
+            drop(sender);
+            self.replace_root(&root_text, receiver)
+        })
+    }
+
+    fn ensure_root_is_nonoverlapping(&self, candidate: &Path) -> Result<()> {
+        for existing in self.indexed_roots()? {
+            if existing == candidate {
+                continue;
+            }
+            if candidate.starts_with(&existing) || existing.starts_with(candidate) {
+                bail!(
+                    "index root {} overlaps existing root {}; remove one of them first",
+                    candidate.display(),
+                    existing.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_root(&mut self, root: &str, paths: Receiver<PathBuf>) -> Result<IndexStats> {
+        let transaction = self.connection.transaction()?;
+        remove_root(&transaction, root)?;
+        let mut stats = IndexStats::default();
+        {
+            let mut insert = transaction.prepare_cached(INSERT_SQL)?;
+            for path in paths {
+                match insert_path(&mut insert, &path, root) {
+                    Ok(()) => stats.indexed += 1,
+                    Err(error) if is_skippable_filesystem_error(&error) => stats.skipped += 1,
+                    // Database/schema failures are never silently counted as
+                    // inaccessible files: that would produce a false-success
+                    // index with zero entries.
+                    Err(error) => {
+                        return Err(error.context(format!("could not index {}", path.display())))
+                    }
+                }
+            }
+        }
+        transaction.commit()?;
+        // Large root replacement can grow WAL close to the database size.
+        // PASSIVE checkpoint never blocks active readers and caps long-term
+        // disk growth; explicit maintenance can later truncate the file.
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+        Ok(stats)
+    }
+
+    /// Whether `path` was indexed as a directory before an event. This lets the
+    /// watcher distinguish a removed directory (no longer on disk) from a file.
+    pub fn is_indexed_directory(&self, path: impl AsRef<Path>) -> Result<bool> {
+        let path = path_text(&absolute_normalized(path.as_ref())?);
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT kind = 'directory' FROM files WHERE path = ?1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap_or(false))
+    }
+
+    /// Updates or removes a single path after a filesystem notification.
+    pub fn refresh_path(&mut self, path: impl AsRef<Path>, root: impl AsRef<Path>) -> Result<()> {
+        let path = absolute_normalized(path.as_ref())?;
+        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let transaction = self.connection.transaction()?;
+        remove_exact_path(&transaction, &path_text(&path))?;
+        if path.exists() {
+            let mut insert = transaction.prepare_cached(INSERT_SQL)?;
+            if let Err(error) = insert_path(&mut insert, &path, &root) {
+                if !is_skippable_filesystem_error(&error) {
+                    return Err(error.context(format!("could not refresh {}", path.display())));
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Updates several ordinary file paths in one SQLite transaction. Paths
+    /// are deduplicated by the writer before reaching this method.
+    pub fn refresh_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        root: impl AsRef<Path>,
+    ) -> Result<()> {
+        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let transaction = self.connection.transaction()?;
+        let mut insert = transaction.prepare_cached(INSERT_SQL)?;
+        for path in paths {
+            let path = absolute_normalized(&path)?;
+            remove_exact_path(&transaction, &path_text(&path))?;
+            if path.exists() {
+                if let Err(error) = insert_path(&mut insert, &path, &root) {
+                    if !is_skippable_filesystem_error(&error) {
+                        return Err(error.context(format!("could not refresh {}", path.display())));
+                    }
+                }
+            }
+        }
+        drop(insert);
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Replaces the indexed representation of one directory subtree.
+    ///
+    /// Directory create, remove, and rename notifications commonly describe a
+    /// whole subtree. Rebuilding only that subtree preserves correctness while
+    /// avoiding an expensive rebuild of an unrelated large root. A path that
+    /// no longer exists is handled as a cheap descendant delete.
+    pub fn refresh_subtree(
+        &mut self,
+        path: impl AsRef<Path>,
+        root: impl AsRef<Path>,
+    ) -> Result<IndexStats> {
+        let path = absolute_normalized(path.as_ref())?;
+        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let path_text = path_text(&path);
+        if !path.is_dir() {
+            let transaction = self.connection.transaction()?;
+            remove_subtree(&transaction, &path_text)?;
+            transaction.commit()?;
+            return Ok(IndexStats::default());
+        }
+        let (sender, receiver) = mpsc::sync_channel(SCAN_CHANNEL_CAPACITY);
+        let walk_root = path.clone();
+        let excluded_data_dir = self.excluded_data_dir.clone();
+        let worker_sender = sender.clone();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut builder = WalkBuilder::new(walk_root);
+                builder
+                    .hidden(false)
+                    .ignore(false)
+                    .git_ignore(false)
+                    .git_global(false)
+                    .git_exclude(false)
+                    .follow_links(false);
+                if let Some(excluded_data_dir) = excluded_data_dir {
+                    builder
+                        .filter_entry(move |entry| !entry.path().starts_with(&excluded_data_dir));
+                }
+                builder.build_parallel().run(|| {
+                    let sender = worker_sender.clone();
+                    Box::new(move |entry| {
+                        if let Ok(entry) = entry {
+                            let _ = sender.send(entry.into_path());
+                        }
+                        ignore::WalkState::Continue
+                    })
+                });
+            });
+            drop(sender);
+            self.replace_subtree(&path_text, &root, receiver)
+        })
+    }
+
+    fn replace_subtree(
+        &mut self,
+        path: &str,
+        root: &str,
+        paths: Receiver<PathBuf>,
+    ) -> Result<IndexStats> {
+        let transaction = self.connection.transaction()?;
+        remove_subtree(&transaction, path)?;
+        let mut stats = IndexStats::default();
+        {
+            let mut insert = transaction.prepare_cached(INSERT_SQL)?;
+            for path in paths {
+                match insert_path(&mut insert, &path, root) {
+                    Ok(()) => stats.indexed += 1,
+                    Err(error) if is_skippable_filesystem_error(&error) => stats.skipped += 1,
+                    Err(error) => {
+                        return Err(error.context(format!("could not refresh {}", path.display())))
+                    }
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(stats)
+    }
+}
+
+fn is_skippable_filesystem_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+        )
+    })
+}
+
+fn remove_root(transaction: &Transaction<'_>, root: &str) -> Result<()> {
+    transaction.execute("DELETE FROM files WHERE root = ?1", [root])?;
+    Ok(())
+}
+
+/// Deletes one file path through the `path UNIQUE` index. Ordinary file
+/// updates must not scan possible descendants in a large index.
+fn remove_exact_path(transaction: &Transaction<'_>, path: &str) -> Result<()> {
+    transaction.execute("DELETE FROM files WHERE path = ?1", [path])?;
+    Ok(())
+}
+
+/// Deletes a directory and all descendants through a BINARY-collated path
+/// range. Unlike `substr(path, ...)`, this lets SQLite use `path UNIQUE` while
+/// still distinguishing `/tree` from the sibling `/tree2`.
+fn remove_subtree(transaction: &Transaction<'_>, path: &str) -> Result<()> {
+    let separator = std::path::MAIN_SEPARATOR;
+    let prefix = if path.ends_with(separator) {
+        path.to_owned()
+    } else {
+        format!("{path}{separator}")
+    };
+    // Both native separators are ASCII (`/` or `\\`), so the immediately
+    // following byte forms an exclusive upper range bound for every child.
+    let next_separator = char::from(separator as u8 + 1);
+    let upper = format!("{}{}", &prefix[..prefix.len() - 1], next_separator);
+    transaction.execute(
+        "DELETE FROM files WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![path, prefix, upper],
+    )?;
+    Ok(())
+}
+
+fn insert_path(
+    statement: &mut rusqlite::CachedStatement<'_>,
+    path: &Path,
+    root: &str,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_text(path));
+    let path = path_text(path);
+    let kind = Kind::from_metadata(&metadata);
+    let modified = metadata.modified().ok().and_then(unix_seconds);
+    statement.execute(params![
+        path,
+        name,
+        fold(&name),
+        kind.as_str(),
+        metadata.len() as i64,
+        modified,
+        root,
+    ])?;
+    Ok(())
+}
+
+fn absolute_normalized(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+pub(super) fn unix_seconds(time: SystemTime) -> Option<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs() as i64)
+}
