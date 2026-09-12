@@ -1,12 +1,20 @@
 //! SQLite schema definition and migrations.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rusqlite::Connection;
 
-/// Creates the current schema when absent, then migrates older layouts.
+/// Current on-disk schema revision, tracked via `PRAGMA user_version`.
+///
+/// Bump this whenever `initialize` or a migration changes the layout, and add
+/// a matching step below. Stamping the version lets an already-current index
+/// skip the shape inspection on every open.
+pub(super) const SCHEMA_VERSION: i64 = 1;
+
+/// Creates the schema when absent, then applies pending migrations.
 ///
 /// Kept separate from `Index::open` so the open path only deals with
-/// connection setup and the schema can evolve with its own tests.
+/// connection setup and the schema can evolve with its own tests. A database
+/// written by a newer build is rejected instead of being silently misread.
 pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
     connection.execute_batch(
         r#"
@@ -40,7 +48,18 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
             END;
             "#,
     )?;
-    migrate_compact_schema(connection)
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        bail!(
+            "index schema version {version} is newer than this FlashFind build supports \
+             ({SCHEMA_VERSION}); upgrade FlashFind instead of downgrading the index"
+        );
+    }
+    if version < SCHEMA_VERSION {
+        migrate_compact_schema(connection)?;
+        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(())
 }
 
 /// Rebuilds prior schemas into the compact name-only layout. This removes the
@@ -136,4 +155,35 @@ pub(super) fn hex(bytes: &[u8]) -> String {
         output.push(DIGITS[(byte & 15) as usize] as char);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version_of(connection: &Connection) -> i64 {
+        connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn open_stamps_and_reuses_the_schema_version() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize(&mut connection).unwrap();
+        assert_eq!(version_of(&connection), SCHEMA_VERSION);
+        // Re-running must be a no-op rather than a rebuild.
+        initialize(&mut connection).unwrap();
+        assert_eq!(version_of(&connection), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn rejects_a_newer_schema_version() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let error = initialize(&mut connection).unwrap_err().to_string();
+        assert!(error.contains("newer than this FlashFind build"));
+    }
 }
