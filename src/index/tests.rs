@@ -339,3 +339,63 @@ fn refreshes_a_deep_directory_subtree_without_rebuilding_its_root() {
     assert!(index.search("needle", 10).unwrap().is_empty());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn excludes_configured_globs_from_indexing() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-exclude-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(root.join("node_modules")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("node_modules/keep.txt"), "x").unwrap();
+    fs::write(root.join("src/app.tmp"), "x").unwrap();
+    fs::write(root.join("src/main.rs"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.set_exclusions(vec!["node_modules".into(), "*.tmp".into()]);
+    index.index_root(&root).unwrap();
+    assert!(index.search("keep", 10).unwrap().is_empty());
+    assert!(index.search("app", 10).unwrap().is_empty());
+    assert!(index
+        .search("main", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("src/main.rs")));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn incremental_refresh_skips_excluded_paths() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-exclude-refresh-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("kept.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.set_exclusions(vec!["*.log".into()]);
+    index.index_root(&root).unwrap();
+
+    let ignored = root.join("noise.log");
+    fs::write(&ignored, "x").unwrap();
+    index.refresh_paths(vec![ignored], &root).unwrap();
+    assert!(index.search("noise", 10).unwrap().is_empty());
+
+    let kept = root.join("added.txt");
+    fs::write(&kept, "x").unwrap();
+    index.refresh_paths(vec![kept.clone()], &root).unwrap();
+    assert!(index
+        .search("added", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path == kept));
+    let _ = fs::remove_dir_all(root);
+}

@@ -1,6 +1,7 @@
 //! Bulk root indexing and incremental refresh after filesystem events.
 
 use anyhow::{bail, Result};
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::WalkBuilder;
 use rusqlite::{params, Transaction};
 use std::fs;
@@ -28,6 +29,7 @@ impl Index {
         let (sender, receiver) = mpsc::sync_channel(SCAN_CHANNEL_CAPACITY);
         let walk_root = root.clone();
         let excluded_data_dir = self.excluded_data_dir.clone();
+        let overrides = self.overrides_for(&root)?;
         let worker_sender = sender.clone();
 
         std::thread::scope(|scope| {
@@ -40,6 +42,9 @@ impl Index {
                     .git_global(false)
                     .git_exclude(false)
                     .follow_links(false);
+                if let Some(overrides) = overrides {
+                    builder.overrides(overrides);
+                }
                 if let Some(excluded_data_dir) = excluded_data_dir {
                     builder
                         .filter_entry(move |entry| !entry.path().starts_with(&excluded_data_dir));
@@ -121,10 +126,12 @@ impl Index {
     /// Updates or removes a single path after a filesystem notification.
     pub fn refresh_path(&mut self, path: impl AsRef<Path>, root: impl AsRef<Path>) -> Result<()> {
         let path = absolute_normalized(path.as_ref())?;
-        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let root_path = absolute_normalized(root.as_ref())?;
+        let root = path_text(&root_path);
+        let overrides = self.overrides_for(&root_path)?;
         let transaction = self.connection.transaction()?;
         remove_exact_path(&transaction, &path_text(&path))?;
-        if path.exists() {
+        if path.exists() && !is_excluded(overrides.as_ref(), &path) {
             let mut insert = transaction.prepare_cached(INSERT_SQL)?;
             if let Err(error) = insert_path(&mut insert, &path, &root) {
                 if !is_skippable_filesystem_error(&error) {
@@ -143,13 +150,15 @@ impl Index {
         paths: impl IntoIterator<Item = PathBuf>,
         root: impl AsRef<Path>,
     ) -> Result<()> {
-        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let root_path = absolute_normalized(root.as_ref())?;
+        let root = path_text(&root_path);
+        let overrides = self.overrides_for(&root_path)?;
         let transaction = self.connection.transaction()?;
         let mut insert = transaction.prepare_cached(INSERT_SQL)?;
         for path in paths {
             let path = absolute_normalized(&path)?;
             remove_exact_path(&transaction, &path_text(&path))?;
-            if path.exists() {
+            if path.exists() && !is_excluded(overrides.as_ref(), &path) {
                 if let Err(error) = insert_path(&mut insert, &path, &root) {
                     if !is_skippable_filesystem_error(&error) {
                         return Err(error.context(format!("could not refresh {}", path.display())));
@@ -174,9 +183,11 @@ impl Index {
         root: impl AsRef<Path>,
     ) -> Result<IndexStats> {
         let path = absolute_normalized(path.as_ref())?;
-        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let root_path = absolute_normalized(root.as_ref())?;
+        let root = path_text(&root_path);
         let path_text = path_text(&path);
-        if !path.is_dir() {
+        let overrides = self.overrides_for(&root_path)?;
+        if !path.is_dir() || is_excluded(overrides.as_ref(), &path) {
             let transaction = self.connection.transaction()?;
             remove_subtree(&transaction, &path_text)?;
             transaction.commit()?;
@@ -197,6 +208,9 @@ impl Index {
                     .git_global(false)
                     .git_exclude(false)
                     .follow_links(false);
+                if let Some(overrides) = overrides {
+                    builder.overrides(overrides);
+                }
                 if let Some(excluded_data_dir) = excluded_data_dir {
                     builder
                         .filter_entry(move |entry| !entry.path().starts_with(&excluded_data_dir));
@@ -240,6 +254,26 @@ impl Index {
         transaction.commit()?;
         Ok(stats)
     }
+}
+
+impl Index {
+    /// Builds an `ignore` override matcher for `root` from the configured
+    /// exclusion patterns. Patterns are exclusion globs, so each is prefixed
+    /// with `!` to select the ignore branch of the override semantics.
+    fn overrides_for(&self, root: &Path) -> Result<Option<Override>> {
+        if self.exclude.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = OverrideBuilder::new(root);
+        for pattern in &self.exclude {
+            builder.add(&format!("!{pattern}"))?;
+        }
+        Ok(Some(builder.build()?))
+    }
+}
+
+fn is_excluded(overrides: Option<&Override>, path: &Path) -> bool {
+    overrides.is_some_and(|overrides| overrides.matched(path, path.is_dir()).is_ignore())
 }
 
 fn is_skippable_filesystem_error(error: &anyhow::Error) -> bool {

@@ -37,7 +37,13 @@ fn main() -> Result<()> {
         },
         Command::Index { roots } => {
             let roots = if roots.is_empty() {
-                default_roots()?
+                let mut roots = default_roots()?;
+                for root in flashfind::config::load()?.roots {
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+                roots
             } else {
                 roots
             };

@@ -136,7 +136,10 @@ def main() -> int:
     root = workdir / "root"
     data_home = root / "data"
     log = workdir / "daemon.log"
-    environment = os.environ | {"XDG_DATA_HOME": str(data_home)}
+    environment = os.environ | {
+        "XDG_DATA_HOME": str(data_home),
+        "XDG_CONFIG_HOME": str(workdir / "config"),
+    }
     daemon: subprocess.Popen[str] | None = None
 
     try:

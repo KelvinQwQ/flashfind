@@ -41,6 +41,7 @@
 详细文档：
 
 - [架构](docs/architecture.md)
+- [配置](docs/configuration.md)
 - [daemon 管理](docs/daemon-management.md)
 - [故障排查](docs/troubleshooting.md)
 - [贡献指南](CONTRIBUTING.md)

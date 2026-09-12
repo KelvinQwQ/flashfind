@@ -4,10 +4,12 @@
 //! protocol, and small platform-specific file helpers. The interactive TUI,
 //! the daemon runtime, and the CLI live in the `flashfind` binary.
 
+pub mod config;
 pub mod index;
 pub mod platform;
 pub mod protocol;
 
+pub use config::Config;
 pub use index::{
     DatabaseStats, Index, IndexStats, IndexedRoot, Kind, QuerySyntaxError, SearchPage, SearchResult,
 };

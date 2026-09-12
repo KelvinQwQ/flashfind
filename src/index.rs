@@ -100,27 +100,41 @@ pub struct Index {
     connection: Connection,
     database_path: PathBuf,
     excluded_data_dir: Option<PathBuf>,
+    exclude: Vec<String>,
 }
 
 impl Index {
     /// Opens the per-user index. Its default location is platform appropriate:
     /// `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS,
     /// and `$XDG_DATA_HOME` / `~/.local/share` on Linux.
+    ///
+    /// Exclusion patterns are loaded from the user configuration file.
     pub fn open_default() -> Result<Self> {
         let dirs = ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
             .context("could not determine an application data directory")?;
         let data_dir = dirs.data_local_dir().to_path_buf();
         fs::create_dir_all(&data_dir).context("could not create index directory")?;
-        Self::open_with_excluded_data_dir(data_dir.join("index.sqlite3"), Some(data_dir))
+        let config = crate::config::load()?;
+        Self::open_with_excluded_data_dir(
+            data_dir.join("index.sqlite3"),
+            Some(data_dir),
+            config.exclude,
+        )
     }
 
     pub fn open(database: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_excluded_data_dir(database, None)
+        Self::open_with_excluded_data_dir(database, None, Vec::new())
+    }
+
+    /// Replaces the exclusion patterns used for subsequent scans and refreshes.
+    pub fn set_exclusions(&mut self, patterns: Vec<String>) {
+        self.exclude = patterns;
     }
 
     fn open_with_excluded_data_dir(
         database: impl AsRef<Path>,
         excluded_data_dir: Option<PathBuf>,
+        exclude: Vec<String>,
     ) -> Result<Self> {
         let database_path = database.as_ref().to_path_buf();
         let mut connection =
@@ -149,6 +163,7 @@ impl Index {
             connection,
             database_path,
             excluded_data_dir,
+            exclude,
         })
     }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repeatable FlashFind daemon integration suite.
 
-Runs each case with an isolated root and XDG_DATA_HOME. The default suite
+Runs each case with an isolated root, XDG_DATA_HOME, and XDG_CONFIG_HOME. The default suite
 covers daemon lifecycle/recovery, endpoint isolation, SQLite init races, file
 burst consistency, and repeated large-directory renames. Use --quick to skip
 the 5,000-file rename stress test.
@@ -37,7 +37,10 @@ class Sandbox:
 
     @property
     def env(self) -> dict[str, str]:
-        return os.environ | {"XDG_DATA_HOME": str(self.data)}
+        return os.environ | {
+            "XDG_DATA_HOME": str(self.data),
+            "XDG_CONFIG_HOME": str(self.work / "config"),
+        }
 
     def run(self, *args: object, capture: bool = False) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

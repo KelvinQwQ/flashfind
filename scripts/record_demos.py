@@ -49,6 +49,7 @@ def fixture(root: Path, name: str, binary: Path) -> tuple[Path, dict[str, str]]:
     workspace = session / "workspace"
     environment = os.environ | {
         "XDG_DATA_HOME": str(data_home),
+        "XDG_CONFIG_HOME": str(session / "config-home"),
         "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
     }
 
@@ -320,6 +321,7 @@ def main() -> int:
         for name in outputs:
             workspace, environment = root / name / "workspace", os.environ | {
                 "XDG_DATA_HOME": str(root / name / "data-home"),
+                "XDG_CONFIG_HOME": str(root / name / "config-home"),
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
             }
             del workspace

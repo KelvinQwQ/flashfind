@@ -40,7 +40,13 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
     let mut roots = read_index.indexed_roots()?;
     if roots.is_empty() {
         roots = if extra_roots.is_empty() {
-            default_roots()?
+            let mut roots = default_roots()?;
+            for root in flashfind::config::load()?.roots {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+            roots
         } else {
             extra_roots
         };
