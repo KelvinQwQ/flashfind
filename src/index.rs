@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -96,11 +97,29 @@ pub struct DatabaseStats {
     pub page_count: u64,
 }
 
+/// Memoized ranking for the most recently paged expression.
+///
+/// `data_version` is SQLite's cross-connection revision counter: it changes
+/// when the daemon writer commits, which invalidates the entry for reader
+/// connections automatically. Writes on the same connection call
+/// [`Index::invalidate_page_cache`] explicitly.
+pub(super) struct PageCache {
+    pub(super) expression: String,
+    pub(super) data_version: i64,
+    pub(super) results: Vec<SearchResult>,
+    /// True when the ranking is known to be the complete match set.
+    pub(super) complete: bool,
+}
+
 pub struct Index {
     connection: Connection,
     database_path: PathBuf,
     excluded_data_dir: Option<PathBuf>,
     exclude: Vec<String>,
+    /// Interior mutability keeps search methods taking `&self` while caching a
+    /// page ranking. An `Index` is owned by a single thread at a time (one
+    /// daemon worker or one CLI process), so no lock is needed.
+    page_cache: RefCell<Option<PageCache>>,
 }
 
 impl Index {
@@ -164,7 +183,26 @@ impl Index {
             database_path,
             excluded_data_dir,
             exclude,
+            page_cache: RefCell::new(None),
         })
+    }
+
+    /// SQLite's cross-connection revision counter for this database.
+    ///
+    /// The value changes when another connection (the daemon's writer) commits,
+    /// which lets a reader decide whether its cached ranking is still valid.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// Drops the memoized page ranking.
+    ///
+    /// Writes on this connection must call this because `data_version` only
+    /// moves for commits made by *other* connections.
+    pub(super) fn invalidate_page_cache(&self) {
+        self.page_cache.borrow_mut().take();
     }
 
     /// Path of the SQLite database backing this index. For an index opened

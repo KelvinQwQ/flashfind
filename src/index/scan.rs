@@ -16,6 +16,7 @@ impl Index {
     /// Rebuilds one root atomically. Traversal uses `ignore`'s parallel walker;
     /// inaccessible children are skipped rather than aborting the whole index.
     pub fn index_root(&mut self, root: impl AsRef<Path>) -> Result<IndexStats> {
+        self.invalidate_page_cache();
         let root = absolute_normalized(root.as_ref())?;
         if !root.is_dir() {
             bail!("index root is not a directory: {}", root.display());
@@ -125,6 +126,7 @@ impl Index {
 
     /// Updates or removes a single path after a filesystem notification.
     pub fn refresh_path(&mut self, path: impl AsRef<Path>, root: impl AsRef<Path>) -> Result<()> {
+        self.invalidate_page_cache();
         let path = absolute_normalized(path.as_ref())?;
         let root_path = absolute_normalized(root.as_ref())?;
         let root = path_text(&root_path);
@@ -150,6 +152,7 @@ impl Index {
         paths: impl IntoIterator<Item = PathBuf>,
         root: impl AsRef<Path>,
     ) -> Result<()> {
+        self.invalidate_page_cache();
         let root_path = absolute_normalized(root.as_ref())?;
         let root = path_text(&root_path);
         let overrides = self.overrides_for(&root_path)?;
@@ -182,6 +185,7 @@ impl Index {
         path: impl AsRef<Path>,
         root: impl AsRef<Path>,
     ) -> Result<IndexStats> {
+        self.invalidate_page_cache();
         let path = absolute_normalized(path.as_ref())?;
         let root_path = absolute_normalized(root.as_ref())?;
         let root = path_text(&root_path);

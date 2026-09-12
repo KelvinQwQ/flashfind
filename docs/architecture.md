@@ -47,6 +47,19 @@ A few invariants keep the split from decaying:
 - `index::schema` owns the on-disk format. Schema changes bump
   `SCHEMA_VERSION`; an index written by a newer build is rejected, not misread.
 
+## Search
+
+- A term separates *candidate retrieval* (FTS5 trigram index, bounded `LIKE`, or a
+  length predicate) from *exact verification* in Rust, so the index never
+  changes the meaning of a query.
+- A query is parsed into an `And`/`Or` AST and evaluated over per-term result
+  sets ranked by how many terms matched.
+- The ranked window is memoized per connection and invalidated by SQLite's
+  `PRAGMA data_version` (a commit by the daemon writer) or by a local write.
+  The first page computes only its window; the first page beyond it fills the
+  whole allowed window once, so subsequent pages are a slice rather than a
+  deepening recomputation.
+
 ## Consistency
 
 - Ordinary file events are coalesced and written per root in one SQLite transaction.

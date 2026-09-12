@@ -410,3 +410,124 @@ fn incremental_refresh_skips_excluded_paths() {
         .any(|result| result.path == kept));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn page_cache_is_invalidated_by_writes() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-page-cache-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("cached-1.txt"), "x").unwrap();
+    fs::write(root.join("cached-2.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    assert_eq!(
+        index
+            .search_expression_page("cached", 0, 10)
+            .unwrap()
+            .results
+            .len(),
+        2
+    );
+
+    let added = root.join("cached-3.txt");
+    fs::write(&added, "x").unwrap();
+    index.refresh_paths(vec![added.clone()], &root).unwrap();
+    let after = index.search_expression_page("cached", 0, 10).unwrap();
+    assert_eq!(after.results.len(), 3);
+    assert!(after.results.iter().any(|result| result.path == added));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn paged_results_match_the_full_ranking() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-page-match-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    for number in 0..11 {
+        fs::write(root.join(format!("paged-{number:02}.txt")), "x").unwrap();
+    }
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+
+    let full = index
+        .search_expression("paged", 100)
+        .unwrap()
+        .into_iter()
+        .map(|result| result.path)
+        .collect::<Vec<_>>();
+    let mut paged = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = index.search_expression_page("paged", offset, 3).unwrap();
+        paged.extend(page.results.iter().map(|result| result.path.clone()));
+        if !page.has_more || page.results.is_empty() {
+            break;
+        }
+        offset += page.results.len();
+    }
+    assert_eq!(paged, full);
+    let _ = fs::remove_dir_all(root);
+}
+
+fn reference_glob(pattern: &[char], value: &[char]) -> bool {
+    match pattern.split_first() {
+        None => value.is_empty(),
+        Some(('*', rest)) => (0..=value.len()).any(|skip| reference_glob(rest, &value[skip..])),
+        Some(('?', rest)) => !value.is_empty() && reference_glob(rest, &value[1..]),
+        Some((&literal, rest)) => {
+            value.first() == Some(&literal) && reference_glob(rest, &value[1..])
+        }
+    }
+}
+
+fn expand(prefixes: &[Vec<char>], alphabet: &[char]) -> Vec<Vec<char>> {
+    let mut next = Vec::new();
+    for prefix in prefixes {
+        for &character in alphabet {
+            let mut extended = prefix.clone();
+            extended.push(character);
+            next.push(extended);
+        }
+    }
+    next
+}
+
+#[test]
+fn glob_matcher_agrees_with_a_recursive_reference() {
+    let alphabet = ['a', 'b', '*', '?'];
+    let mut patterns = Vec::new();
+    let mut level = vec![Vec::<char>::new()];
+    for _ in 0..=3 {
+        patterns.extend(level.iter().cloned());
+        level = expand(&level, &alphabet);
+    }
+    let mut values = Vec::new();
+    let mut level = vec![Vec::<char>::new()];
+    for _ in 0..=3 {
+        values.extend(level.iter().cloned());
+        level = expand(&level, &['a', 'b']);
+    }
+    assert!(patterns.len() > 64 && values.len() > 8);
+    for pattern in &patterns {
+        for value in &values {
+            let text: String = value.iter().collect();
+            assert_eq!(
+                glob_matches_compiled(pattern, &text),
+                reference_glob(pattern, value),
+                "pattern={pattern:?} value={text:?}"
+            );
+        }
+    }
+}

@@ -9,4 +9,14 @@ Regenerate event measurements with:
 ./scripts/integration_test.py
 ```
 
+Search latency has two probes:
+
+```bash
+# End-to-end CLI path; process startup dominates, useful for regressions.
+./scripts/benchmark_search.py --iterations 7
+
+# In-process search layer only; use this to compare algorithmic changes.
+cargo run --release --example search_bench -- <corpus-root>
+```
+
 For a performance change, record the command, root shape, sample count, and before/after median, p95, and maximum before updating a baseline.

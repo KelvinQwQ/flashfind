@@ -1,82 +1,129 @@
 //! Query execution against the FTS5 candidate index.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
 use super::query::{parse_expression, Expr};
-use super::{Index, Kind, SearchPage, SearchResult};
+use super::{Index, Kind, PageCache, SearchPage, SearchResult};
 
-impl Index {
-    /// Searches a case-insensitive Unicode glob term. `*` matches zero or more
-    /// characters and `?` exactly one. A longest literal fragment drives FTS5;
-    /// the glob itself is always verified in Rust, so FTS never changes meaning.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        let query = fold(query.trim());
-        if query.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+/// Upper bound on a paged result window. Matches the historical CLI ceiling so
+/// `--offset` beyond it cannot silently walk a larger list.
+const MAX_RESULT_WINDOW: usize = 10_001;
+
+/// Raw candidate row: `(path, kind, size, modified, name_folded, name_folded)`.
+type Candidate = (String, Kind, u64, Option<i64>, String, String);
+
+/// A single query term, resolved into a candidate strategy and an exact matcher.
+///
+/// Candidate retrieval may over-approximate (FTS5 trigram, bounded `LIKE`, or a
+/// length predicate); [`Term::matches`] is the authority on whether a row is a
+/// real match, so the index never changes the meaning of a query.
+struct Term {
+    /// Case-folded pattern, including any glob metacharacters.
+    pattern: String,
+    /// Longest run without `*`/`?`; anchors candidate selection.
+    literal: String,
+    /// Compiled glob when the pattern contains `*` or `?`.
+    glob: Option<Vec<char>>,
+}
+
+impl Term {
+    fn new(raw: &str) -> Self {
+        let pattern = fold(raw.trim());
+        let glob = pattern
+            .contains(['*', '?'])
+            .then(|| pattern.chars().collect());
+        let literal = longest_literal(&pattern);
+        Self {
+            pattern,
+            literal,
+            glob,
         }
-        // The requested page size drives candidate collection. This keeps the
-        // 200-row TUI first page cheap while allowing a CLI/user to page much
-        // further than 200 without silently losing indexed matches.
-        let candidate_limit = limit.saturating_mul(6).clamp(256, 50_000) as i64;
-        let literal = longest_literal(&query);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pattern.is_empty()
+    }
+
+    /// Exact match against a case-folded name.
+    fn matches(&self, name_folded: &str) -> bool {
+        match &self.glob {
+            Some(pattern) => glob_matches_compiled(pattern, name_folded),
+            None => name_folded.contains(&self.pattern),
+        }
+    }
+
+    /// Fetches at most `limit` raw candidates, before exact verification.
+    fn candidates(&self, connection: &Connection, limit: i64) -> Result<Vec<Candidate>> {
         let mut candidates = Vec::new();
-        if literal.chars().count() >= 3 {
-            let mut statement = self.connection.prepare(
+        if self.literal.chars().count() >= 3 {
+            let mut statement = connection.prepare(
                 "SELECT f.path, f.kind, f.size, f.modified, f.name_folded, f.name_folded
                  FROM file_grams g JOIN files f ON f.id = g.rowid
                  WHERE g.name_folded MATCH ?1
                  LIMIT ?2",
             )?;
-            let rows = statement.query_map(
-                params![fts_phrase(&literal), candidate_limit],
-                row_from_query,
-            )?;
+            let rows =
+                statement.query_map(params![fts_phrase(&self.literal), limit], row_from_query)?;
             for row in rows {
                 candidates.push(row?);
             }
-        } else if !literal.is_empty() {
-            // One/two-character text is deliberately supported. It cannot use
-            // a trigram index, so SQLite stops as soon as it has a bounded
+        } else if !self.literal.is_empty() {
+            // One/two-character text is deliberately supported. It cannot use a
+            // trigram index, so SQLite stops as soon as it has a bounded
             // candidate set; the asynchronous TUI keeps this off the UI thread.
-            let pattern = like_contains_pattern(&literal);
-            let mut statement = self.connection.prepare(
+            let pattern = like_contains_pattern(&self.literal);
+            let mut statement = connection.prepare(
                 "SELECT path, kind, size, modified, name_folded, name_folded FROM files
                  WHERE name_folded LIKE ?1 ESCAPE '\\'
                  LIMIT ?2",
             )?;
-            let rows = statement.query_map(params![pattern, candidate_limit], row_from_query)?;
+            let rows = statement.query_map(params![pattern, limit], row_from_query)?;
             for row in rows {
                 candidates.push(row?);
             }
         } else {
             // A pure wildcard is valid. Its minimum-length predicate is cheap,
             // returns immediately for `*`, and avoids an unbounded Rust scan.
-            let (question_marks, has_star) = pure_glob_shape(&query).expect("query has no literal");
+            let (question_marks, has_star) =
+                pure_glob_shape(&self.pattern).expect("pattern has no literal");
             let operator = if has_star { ">=" } else { "=" };
             let sql = format!(
                 "SELECT path, kind, size, modified, name_folded, name_folded FROM files
                  WHERE length(name_folded) {operator} ?1
                  LIMIT ?2"
             );
-            let mut statement = self.connection.prepare(&sql)?;
-            let rows = statement.query_map(
-                params![question_marks as i64, candidate_limit],
-                row_from_query,
-            )?;
+            let mut statement = connection.prepare(&sql)?;
+            let rows =
+                statement.query_map(params![question_marks as i64, limit], row_from_query)?;
             for row in rows {
                 candidates.push(row?);
             }
         }
-        let compiled_glob = query
-            .contains(['*', '?'])
-            .then(|| query.chars().collect::<Vec<_>>());
-        candidates.retain(|(_, _, _, _, name, _)| match &compiled_glob {
-            Some(pattern) => glob_matches_compiled(pattern, name),
-            None => name.contains(&query),
-        });
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(score(&literal, &candidate.4)));
+        Ok(candidates)
+    }
+}
+
+impl Index {
+    /// Searches a case-insensitive Unicode glob term. `*` matches zero or more
+    /// characters and `?` exactly one. A longest literal fragment drives FTS5;
+    /// the glob itself is always verified in Rust, so FTS never changes meaning.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let term = Term::new(query);
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The requested page size drives candidate collection. This keeps the
+        // 200-row TUI first page cheap while allowing a CLI/user to page much
+        // further than 200 without silently losing indexed matches.
+        let candidate_limit = limit.saturating_mul(6).clamp(256, 50_000) as i64;
+        let mut candidates = term.candidates(&self.connection, candidate_limit)?;
+        candidates.retain(|candidate| term.matches(&candidate.4));
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(score(&term.literal, &candidate.4)));
         Ok(candidates
             .into_iter()
             .take(limit)
@@ -165,9 +212,11 @@ impl Index {
         })
     }
 
-    /// Returns a stable slice of an expression result. `has_more` is exact for
-    /// the requested bounded result window and lets a TUI load subsequent pages
-    /// instead of exposing a hidden 200-result ceiling.
+    /// Returns a stable slice of a ranked expression result.
+    ///
+    /// The full ranking is memoized per `(expression, data_version)`, so
+    /// scrolling to deeper pages costs a slice instead of recomputing the
+    /// prefix on every request. The cache is bounded by [`MAX_RESULT_WINDOW`].
     pub fn search_expression_page(
         &self,
         expression: &str,
@@ -180,19 +229,54 @@ impl Index {
                 has_more: false,
             });
         }
-        let requested = offset.saturating_add(limit).saturating_add(1).min(10_001);
-        let mut results = self.search_expression(expression, requested)?;
+        let requested = offset
+            .saturating_add(limit)
+            .saturating_add(1)
+            .min(MAX_RESULT_WINDOW);
+        let version = self.data_version()?;
+        // Two states matter. A fresh expression computes only the requested
+        // window, so the first page stays cheap. Once the caller pages past
+        // that window, the whole allowed window is computed in one go so every
+        // later page is a cheap slice rather than a fresh deepening scan.
+        let (rebuild, already_partial) = {
+            let cache = self.page_cache.borrow();
+            match cache.as_ref() {
+                Some(entry) if entry.expression == expression && entry.data_version == version => {
+                    let sufficient = entry.complete || entry.results.len() >= requested;
+                    (!sufficient, true)
+                }
+                _ => (true, false),
+            }
+        };
+        if rebuild {
+            let target = if already_partial {
+                MAX_RESULT_WINDOW
+            } else {
+                requested
+            };
+            let results = self.search_expression(expression, target)?;
+            let complete = results.len() < target;
+            *self.page_cache.borrow_mut() = Some(PageCache {
+                expression: expression.to_owned(),
+                data_version: version,
+                results,
+                complete,
+            });
+        }
+        let cache = self.page_cache.borrow();
+        let entry = cache.as_ref().expect("page cache just populated");
+        let results = &entry.results;
         let has_more = results.len() > offset.saturating_add(limit);
         let start = offset.min(results.len());
         let end = start.saturating_add(limit).min(results.len());
-        results = results.drain(start..end).collect();
-        Ok(SearchPage { results, has_more })
+        Ok(SearchPage {
+            results: results[start..end].to_vec(),
+            has_more,
+        })
     }
 }
 
-fn search_result(
-    (path, kind, size, modified, _, _): (String, Kind, u64, Option<i64>, String, String),
-) -> SearchResult {
+fn search_result((path, kind, size, modified, _, _): Candidate) -> SearchResult {
     SearchResult {
         path: PathBuf::from(path),
         kind,
@@ -201,9 +285,7 @@ fn search_result(
     }
 }
 
-fn row_from_query(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(String, Kind, u64, Option<i64>, String, String)> {
+fn row_from_query(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
     let kind: String = row.get(1)?;
     Ok((
         row.get(0)?,
