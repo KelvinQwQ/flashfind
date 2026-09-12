@@ -24,7 +24,7 @@ src/index.rs                Index struct: open, stats, roots
 src/index/schema.rs         DDL + PRAGMA user_version migrations
 src/index/scan.rs           bulk root indexing + incremental refresh
 src/index/search.rs         FTS5 candidate lookup + exact verification
-src/index/query.rs          `&`/`|`/quoted expression parsing
+src/index/query.rs          expression AST parsing (`&`, `|`, quotes)
 src/main.rs                 CLI dispatch
 src/cli.rs                  clap command definition
 src/client.rs               IPC client + daemon bootstrap

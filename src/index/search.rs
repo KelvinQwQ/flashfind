@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::params;
 use std::path::PathBuf;
 
-use super::query::parse_expression;
+use super::query::{parse_expression, Expr};
 use super::{Index, Kind, SearchPage, SearchResult};
 
 impl Index {
@@ -84,63 +84,85 @@ impl Index {
             .collect())
     }
 
-    /// Evaluates `&` (intersection), `|` (union), whitespace-as-AND, and
-    /// quoted terms. `&` has higher precedence than `|`.
+    /// Evaluates a parsed query expression. `&` intersects, `|` unions, and
+    /// results are ranked by how many terms matched.
     pub fn search_expression(&self, expression: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        let groups = parse_expression(expression)?;
-        if groups.is_empty() || limit == 0 {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let parsed = parse_expression(expression)?;
         // Intersection quality stays high without letting a multi-term query
         // inflate each term's candidate list into tens of thousands of rows.
         let candidate_limit = limit.saturating_mul(4).clamp(256, 40_000);
-        let mut union = std::collections::BTreeMap::<PathBuf, (SearchResult, u16)>::new();
-        for group in groups {
-            let mut intersection: Option<std::collections::BTreeMap<PathBuf, (SearchResult, u16)>> =
-                None;
-            for term in group {
-                let results = self.search(&term, candidate_limit)?;
-                let current = results
-                    .into_iter()
-                    .map(|result| {
-                        let path = result.path.clone();
-                        (path, (result, 1_u16))
-                    })
-                    .collect::<std::collections::BTreeMap<_, _>>();
-                intersection = Some(match intersection {
-                    None => current,
-                    Some(previous) => previous
-                        .into_iter()
-                        .filter_map(|(path, (result, score))| {
-                            current
-                                .get(&path)
-                                .map(|(_, next_score)| (path, (result, score + next_score)))
-                        })
-                        .collect(),
-                });
-                if intersection
-                    .as_ref()
-                    .is_some_and(|results| results.is_empty())
-                {
-                    break;
-                }
-            }
-            if let Some(results) = intersection {
-                for (path, value) in results {
-                    union
-                        .entry(path)
-                        .and_modify(|existing| existing.1 = existing.1.max(value.1))
-                        .or_insert(value);
-                }
-            }
-        }
-        let mut results = union.into_values().collect::<Vec<_>>();
+        let mut results = self
+            .evaluate(&parsed, candidate_limit)?
+            .into_values()
+            .collect::<Vec<_>>();
         results.sort_by_key(|(_, matches)| std::cmp::Reverse(*matches));
         Ok(results
             .into_iter()
             .take(limit)
             .map(|(result, _)| result)
             .collect())
+    }
+
+    /// Evaluates an expression tree into path-keyed results with a match count.
+    ///
+    /// A `Term` contributes one match per hit; `And` intersects the path sets
+    /// and sums the counts of the terms that matched; `Or` unions them and
+    /// keeps the best count for each path.
+    fn evaluate(
+        &self,
+        expression: &Expr,
+        candidate_limit: usize,
+    ) -> Result<std::collections::BTreeMap<PathBuf, (SearchResult, u16)>> {
+        use std::collections::BTreeMap;
+        Ok(match expression {
+            Expr::Term(term) => self
+                .search(term, candidate_limit)?
+                .into_iter()
+                .map(|result| {
+                    let path = result.path.clone();
+                    (path, (result, 1_u16))
+                })
+                .collect(),
+            Expr::And(children) => {
+                let mut children = children.iter();
+                let Some(first) = children.next() else {
+                    return Ok(BTreeMap::new());
+                };
+                let mut intersection = self.evaluate(first, candidate_limit)?;
+                for child in children {
+                    if intersection.is_empty() {
+                        break;
+                    }
+                    let current = self.evaluate(child, candidate_limit)?;
+                    intersection = intersection
+                        .into_iter()
+                        .filter_map(|(path, (result, score))| {
+                            current
+                                .get(&path)
+                                .map(|(_, next)| (path, (result, score + next)))
+                        })
+                        .collect();
+                }
+                intersection
+            }
+            Expr::Or(children) => {
+                let mut union = BTreeMap::new();
+                for child in children {
+                    for (path, value) in self.evaluate(child, candidate_limit)? {
+                        union
+                            .entry(path)
+                            .and_modify(|existing: &mut (SearchResult, u16)| {
+                                existing.1 = existing.1.max(value.1);
+                            })
+                            .or_insert(value);
+                    }
+                }
+                union
+            }
+        })
     }
 
     /// Returns a stable slice of an expression result. `has_more` is exact for

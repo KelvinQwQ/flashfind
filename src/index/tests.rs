@@ -1,6 +1,6 @@
 //! Index tests shared across the schema, scan, and search submodules.
 
-use super::query::parse_expression;
+use super::query::{parse_expression, Expr};
 use super::scan::unix_seconds;
 use super::schema::grams;
 use super::search::{
@@ -42,10 +42,21 @@ fn matches_unicode_globs_and_extracts_an_anchor() {
 fn parses_and_before_or_with_quoted_terms() {
     assert_eq!(
         parse_expression("report & \"quarterly final\" | invoice").unwrap(),
-        vec![
-            vec!["report".to_owned(), "quarterly final".to_owned()],
-            vec!["invoice".to_owned()],
-        ]
+        Expr::Or(vec![
+            Expr::And(vec![
+                Expr::Term("report".to_owned()),
+                Expr::Term("quarterly final".to_owned()),
+            ]),
+            Expr::Term("invoice".to_owned()),
+        ])
+    );
+    // `&` binds tighter than `|`.
+    assert_eq!(
+        parse_expression("a | b & c").unwrap(),
+        Expr::Or(vec![
+            Expr::Term("a".to_owned()),
+            Expr::And(vec![Expr::Term("b".to_owned()), Expr::Term("c".to_owned())]),
+        ])
     );
     assert!(parse_expression("report | ").is_err());
 }
