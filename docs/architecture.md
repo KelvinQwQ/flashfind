@@ -10,6 +10,43 @@ TUI / CLI ── data-directory-private loopback endpoint + token ── daemon
 
 The daemon is the sole index writer. Search clients use authenticated local IPC and independent SQLite reader connections in daemon workers.
 
+## Code layout
+
+The crate is split so that each concern has one home and can be tested on its
+own. The library holds everything reusable; the binary holds the process-level
+runtime, terminal UI, and command-line surface.
+
+```text
+src/lib.rs                  app data dir + default roots, re-exports
+src/protocol.rs             versioned IPC types (Request/Response/WatcherHealth)
+src/platform.rs             OS file operations (open, open parent, delete)
+src/index.rs                Index struct: open, stats, roots
+src/index/schema.rs         DDL + PRAGMA user_version migrations
+src/index/scan.rs           bulk root indexing + incremental refresh
+src/index/search.rs         FTS5 candidate lookup + exact verification
+src/index/query.rs          `&`/`|`/quoted expression parsing
+src/main.rs                 CLI dispatch
+src/cli.rs                  clap command definition
+src/client.rs               IPC client + daemon bootstrap
+src/format.rs               shared CLI/TUI display formatting
+src/daemon.rs               index writer, watcher, IPC accept loop
+src/daemon/service.rs       request -> index/filesystem side effects
+src/daemon/manage.rs        pid/endpoint files, log rotation, start/stop/status
+src/tui.rs                  app state, event loop, query worker
+src/tui/input.rs            key/paste handling and search-box editing
+src/tui/draw.rs             result list rendering and column layout
+```
+
+A few invariants keep the split from decaying:
+
+- The library never depends on the binary; the binary depends on the library.
+- The wire protocol lives in the library, so additional clients (GUI, editor,
+  MCP bridge) reuse it instead of copying it.
+- `daemon::service` is the only place that turns a protocol request into file
+  or index side effects, so behaviour is identical for every transport.
+- `index::schema` owns the on-disk format. Schema changes bump
+  `SCHEMA_VERSION`; an index written by a newer build is rejected, not misread.
+
 ## Consistency
 
 - Ordinary file events are coalesced and written per root in one SQLite transaction.
