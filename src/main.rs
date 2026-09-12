@@ -8,6 +8,10 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use flashfind::platform::{delete_path, open_parent_path, open_path};
+use flashfind::protocol::{
+    Request, Response, SearchReply, WatcherHealth, WireRequest, IPC_PROTOCOL_VERSION,
+};
 use flashfind::{data_dir, default_roots, Index, Kind, SearchResult};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::{
@@ -18,7 +22,6 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Terminal,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
@@ -38,7 +41,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const LOOPBACK_ADDRESS: &str = "127.0.0.1:0";
-const IPC_PROTOCOL_VERSION: u16 = 6;
 const TUI_PAGE_SIZE: usize = 200;
 const CLI_DEFAULT_LIMIT: usize = 1_000;
 const MAX_SEARCH_LIMIT: usize = 10_000;
@@ -124,100 +126,6 @@ enum DaemonAction {
         #[arg(short, long)]
         follow: bool,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireRequest {
-    token: String,
-    request: Request,
-}
-
-#[derive(Serialize, Deserialize)]
-enum Request {
-    Ping,
-    Status,
-    Search {
-        query: String,
-        offset: usize,
-        limit: usize,
-    },
-    Delete {
-        path: String,
-    },
-    Rename {
-        from: String,
-        to: String,
-    },
-    Open {
-        path: String,
-    },
-    OpenParent {
-        path: String,
-    },
-    Shutdown,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum SearchReply {
-    Page(flashfind::SearchPage),
-    // A freshly upgraded TUI/CLI can still query an old daemon until that
-    // daemon is restarted; older daemons returned Results(Vec<SearchResult>).
-    Legacy(Vec<SearchResult>),
-}
-
-impl SearchReply {
-    fn into_page(self) -> flashfind::SearchPage {
-        match self {
-            Self::Page(page) => page,
-            Self::Legacy(results) => flashfind::SearchPage {
-                results,
-                has_more: false,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WatcherHealth {
-    state: String,
-    watched_roots: usize,
-    last_event_unix_ms: Option<i64>,
-    last_error: Option<String>,
-    overflow_recoveries: u64,
-    last_recovery_ms: Option<u64>,
-    queue_rescans: u64,
-    initializing_root: Option<String>,
-    initial_watch_ms: Option<u64>,
-}
-
-impl Default for WatcherHealth {
-    fn default() -> Self {
-        Self {
-            state: "starting".into(),
-            watched_roots: 0,
-            last_event_unix_ms: None,
-            last_error: None,
-            overflow_recoveries: 0,
-            last_recovery_ms: None,
-            queue_rescans: 0,
-            initializing_root: None,
-            initial_watch_ms: None,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum Response {
-    Pong,
-    Status {
-        protocol: u16,
-        version: String,
-        watcher: WatcherHealth,
-    },
-    Results(SearchReply),
-    Ok(String),
-    Error(String),
 }
 
 fn main() -> Result<()> {
@@ -1121,53 +1029,6 @@ fn ensure_daemon() -> Result<()> {
     start_daemon(&[], false)
 }
 
-fn delete_path(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path)?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn containing_directory(path: &Path) -> Result<&Path> {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .context("selected path has no containing directory")
-}
-
-fn open_parent_path(path: &Path) -> Result<()> {
-    open_path(containing_directory(path)?)
-}
-
-fn open_path(path: &Path) -> Result<()> {
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = ProcessCommand::new("explorer");
-        command.arg(path);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = ProcessCommand::new("open");
-        command.arg(path);
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = ProcessCommand::new("xdg-open");
-        command.arg(path);
-        command
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Search,
@@ -1932,15 +1793,6 @@ mod tests {
         assert_eq!(centered_list_offset(40, 100, 11), 35);
         assert_eq!(centered_list_offset(99, 100, 11), 89);
         assert_eq!(centered_list_offset(3, 4, 11), 0);
-    }
-
-    #[test]
-    fn resolves_containing_directory_without_opening_it() {
-        assert_eq!(
-            containing_directory(Path::new("/home/think/report.txt")).unwrap(),
-            Path::new("/home/think")
-        );
-        assert!(containing_directory(Path::new("")).is_err());
     }
 
     #[test]

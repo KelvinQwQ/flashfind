@@ -5,6 +5,8 @@
 //! the daemon runtime, and the CLI live in the `flashfind` binary.
 
 pub mod index;
+pub mod platform;
+pub mod protocol;
 
 pub use index::{DatabaseStats, Index, IndexStats, IndexedRoot, Kind, SearchPage, SearchResult};
 
