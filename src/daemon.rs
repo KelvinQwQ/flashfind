@@ -1,18 +1,15 @@
 //! Daemon runtime: index writer, watcher event application, and IPC server.
 
 pub(crate) mod manage;
+mod service;
 
 pub(crate) use manage::{daemon_status, print_daemon_log, start_daemon, stop_daemon};
 
 use anyhow::{bail, Context, Result};
-use flashfind::platform::{delete_path, open_parent_path, open_path};
-use flashfind::protocol::{
-    Request, Response, SearchReply, WatcherHealth, WireRequest, IPC_PROTOCOL_VERSION,
-};
+use flashfind::protocol::{Response, WatcherHealth, WireRequest};
 use flashfind::{default_roots, Index};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -23,7 +20,6 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cli::MAX_SEARCH_LIMIT;
 use crate::client::ipc_token;
 use crate::daemon::manage::DaemonPidFile;
 
@@ -420,45 +416,9 @@ pub(crate) fn handle_client(
         )?;
         return Ok(false);
     }
-    if matches!(wire.request, Request::Shutdown) {
-        write_response(&mut stream, &Response::Ok("shutting down".into()))?;
-        return Ok(true);
-    }
-    let response = match wire.request {
-        Request::Ping => Response::Pong,
-        Request::Status => Response::Status {
-            protocol: IPC_PROTOCOL_VERSION,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            watcher: health.lock().expect("watcher health lock poisoned").clone(),
-        },
-        Request::Search {
-            query,
-            offset,
-            limit,
-        } => match index.search_expression_page(&query, offset, limit.clamp(1, MAX_SEARCH_LIMIT)) {
-            Ok(results) => Response::Results(SearchReply::Page(results)),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::Delete { path } => match delete_path(Path::new(&path)) {
-            Ok(()) => Response::Ok("deleted".into()),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::Rename { from, to } => match fs::rename(&from, &to) {
-            Ok(()) => Response::Ok("renamed".into()),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::Open { path } => match open_path(Path::new(&path)) {
-            Ok(()) => Response::Ok("opened".into()),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::OpenParent { path } => match open_parent_path(Path::new(&path)) {
-            Ok(()) => Response::Ok("opened containing directory".into()),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Request::Shutdown => unreachable!("shutdown handled before index request dispatch"),
-    };
-    write_response(&mut stream, &response)?;
-    Ok(false)
+    let outcome = service::execute(wire.request, index, health)?;
+    write_response(&mut stream, &outcome.response)?;
+    Ok(outcome.shutdown)
 }
 
 pub(crate) fn write_response(stream: &mut TcpStream, response: &Response) -> Result<()> {
