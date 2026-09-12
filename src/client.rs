@@ -101,7 +101,7 @@ pub(crate) fn daemon_status_response() -> Result<(u16, String, WatcherHealth)> {
             version,
             watcher,
         } => Ok((protocol, version, watcher)),
-        Response::Error(error) => bail!(error),
+        Response::Error(error) => bail!("{}", error.message),
         _ => bail!("unexpected daemon status response"),
     }
 }

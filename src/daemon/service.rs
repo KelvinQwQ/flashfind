@@ -6,8 +6,11 @@
 //! bridge) can reuse the same behaviour instead of re-implementing it.
 
 use anyhow::Result;
+use flashfind::index::QuerySyntaxError;
 use flashfind::platform::{delete_path, open_parent_path, open_path};
-use flashfind::protocol::{Request, Response, SearchReply, WatcherHealth, IPC_PROTOCOL_VERSION};
+use flashfind::protocol::{
+    ErrorKind, Request, Response, SearchReply, WatcherHealth, IPC_PROTOCOL_VERSION,
+};
 use flashfind::Index;
 use std::fs;
 use std::path::Path;
@@ -43,7 +46,16 @@ pub(crate) fn execute(
             limit,
         } => match index.search_expression_page(&query, offset, limit.clamp(1, MAX_SEARCH_LIMIT)) {
             Ok(results) => Response::Results(SearchReply::Page(results)),
-            Err(error) => Response::Error(error.to_string()),
+            Err(error) => {
+                // A malformed expression is a user error; anything else is a
+                // server-side failure worth surfacing differently.
+                let kind = if error.downcast_ref::<QuerySyntaxError>().is_some() {
+                    ErrorKind::Query
+                } else {
+                    ErrorKind::Internal
+                };
+                Response::error(kind, error.to_string())
+            }
         },
         Request::Delete { path } => operation(delete_path(Path::new(&path)), "deleted"),
         Request::Rename { from, to } => operation(fs::rename(&from, &to), "renamed"),
@@ -68,7 +80,7 @@ pub(crate) fn execute(
 fn operation<E: std::fmt::Display>(result: std::result::Result<(), E>, success: &str) -> Response {
     match result {
         Ok(()) => Response::Ok(success.to_owned()),
-        Err(error) => Response::Error(error.to_string()),
+        Err(error) => Response::error(ErrorKind::Io, error.to_string()),
     }
 }
 

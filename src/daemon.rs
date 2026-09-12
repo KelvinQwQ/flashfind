@@ -6,7 +6,7 @@ mod service;
 pub(crate) use manage::{daemon_status, print_daemon_log, start_daemon, stop_daemon};
 
 use anyhow::{bail, Context, Result};
-use flashfind::protocol::{Response, WatcherHealth, WireRequest};
+use flashfind::protocol::{ErrorKind, Response, WatcherHealth, WireRequest};
 use flashfind::{default_roots, Index};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
@@ -412,7 +412,7 @@ pub(crate) fn handle_client(
     if wire.token != token {
         write_response(
             &mut stream,
-            &Response::Error("unauthorized local request".into()),
+            &Response::error(ErrorKind::Unauthorized, "unauthorized local request"),
         )?;
         return Ok(false);
     }

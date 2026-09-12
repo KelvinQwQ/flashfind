@@ -190,7 +190,7 @@ pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {
 pub(crate) fn stop_daemon() -> Result<()> {
     match send_request(Request::Shutdown) {
         Ok(Response::Ok(_)) => {}
-        Ok(Response::Error(error)) => bail!(error),
+        Ok(Response::Error(error)) => bail!("{}", error.message),
         Ok(_) => bail!("unexpected daemon shutdown response"),
         Err(error) => {
             if daemon_is_listening() {

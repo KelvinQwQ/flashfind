@@ -9,6 +9,8 @@ mod scan;
 mod schema;
 mod search;
 
+pub use query::QuerySyntaxError;
+
 #[cfg(test)]
 mod tests;
 

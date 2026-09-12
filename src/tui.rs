@@ -11,7 +11,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use flashfind::protocol::{Request, Response};
+use flashfind::protocol::{ErrorKind, Request, Response};
 use flashfind::SearchResult;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
@@ -175,7 +175,10 @@ fn start_query_worker() -> (mpsc::Sender<QueryRequest>, mpsc::Receiver<QueryResp
                 limit: TUI_PAGE_SIZE,
             }) {
                 Ok(Response::Results(results)) => Ok(results.into_page()),
-                Ok(Response::Error(error)) => Err(format!("查询语法错误：{error}")),
+                Ok(Response::Error(error)) => Err(match error.kind {
+                    ErrorKind::Query => format!("查询语法错误：{}", error.message),
+                    _ => error.message,
+                }),
                 Ok(_) => Err("服务响应异常".into()),
                 Err(error) => Err(format!("服务不可用：{error}")),
             };
@@ -241,7 +244,7 @@ fn operate(app: &mut App, build: impl FnOnce(String) -> Request) {
             app.submitted_query.clear();
             app.query_changed();
         }
-        Ok(Response::Error(error)) => app.status = error,
+        Ok(Response::Error(error)) => app.status = error.message,
         Ok(_) => app.status = "服务响应异常".into(),
         Err(error) => app.status = error.to_string(),
     }

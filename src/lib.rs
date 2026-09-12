@@ -8,7 +8,9 @@ pub mod index;
 pub mod platform;
 pub mod protocol;
 
-pub use index::{DatabaseStats, Index, IndexStats, IndexedRoot, Kind, SearchPage, SearchResult};
+pub use index::{
+    DatabaseStats, Index, IndexStats, IndexedRoot, Kind, QuerySyntaxError, SearchPage, SearchResult,
+};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;

@@ -84,7 +84,7 @@ fn main() -> Result<()> {
                     }
                     Ok(())
                 }
-                Response::Error(error) => bail!(error),
+                Response::Error(error) => bail!("{}", error.message),
                 _ => bail!("unexpected service response"),
             }
         }

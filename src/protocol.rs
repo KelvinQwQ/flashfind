@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::index::{SearchPage, SearchResult};
 
 /// Bumped whenever the wire format changes incompatibly.
-pub const IPC_PROTOCOL_VERSION: u16 = 6;
+pub const IPC_PROTOCOL_VERSION: u16 = 7;
 
 #[derive(Serialize, Deserialize)]
 pub struct WireRequest {
@@ -88,6 +88,67 @@ impl Default for WatcherHealth {
     }
 }
 
+/// Machine-readable classification for a failed request.
+///
+/// Clients use this for control flow and user-facing wording instead of
+/// parsing the human-readable message. Unknown variants decode as [`Other`],
+/// so an older client can still read a newer daemon's error.
+///
+/// [`Other`]: ErrorKind::Other
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// Missing or wrong IPC token.
+    Unauthorized,
+    /// Malformed search expression.
+    Query,
+    /// The requested path does not exist.
+    NotFound,
+    /// A filesystem operation failed.
+    Io,
+    /// Client/daemon protocol or version mismatch.
+    Incompatible,
+    /// Unexpected server-side failure.
+    Internal,
+    #[serde(other)]
+    Other,
+}
+
+/// Reads both the current `{kind, message}` object and a legacy bare string,
+/// so a new client can still understand an old daemon's error reply.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawError {
+    Message(String),
+    Detailed { kind: ErrorKind, message: String },
+}
+
+/// A typed request failure. Serialized as `{kind, message}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RawError")]
+pub struct ProtocolError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl ProtocolError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<RawError> for ProtocolError {
+    fn from(raw: RawError) -> Self {
+        match raw {
+            RawError::Message(message) => Self::new(ErrorKind::Other, message),
+            RawError::Detailed { kind, message } => Self::new(kind, message),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Response {
     Pong,
@@ -98,7 +159,14 @@ pub enum Response {
     },
     Results(SearchReply),
     Ok(String),
-    Error(String),
+    Error(ProtocolError),
+}
+
+impl Response {
+    /// Builds a typed error response.
+    pub fn error(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self::Error(ProtocolError::new(kind, message))
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +209,33 @@ mod tests {
         let page = reply.into_page();
         assert_eq!(page.results.len(), 1);
         assert!(!page.has_more);
+    }
+
+    #[test]
+    fn typed_error_round_trips_with_its_kind() {
+        let response = Response::error(ErrorKind::Query, "unclosed quote");
+        let json = serde_json::to_string(&response).unwrap();
+        let back: Response = serde_json::from_str(&json).unwrap();
+        match back {
+            Response::Error(error) => {
+                assert_eq!(error.kind, ErrorKind::Query);
+                assert_eq!(error.message, "unclosed quote");
+            }
+            _ => panic!("expected an error response"),
+        }
+    }
+
+    #[test]
+    fn legacy_string_error_decodes_as_other() {
+        // An older daemon sent `{"Error":"message"}`.
+        let back: Response = serde_json::from_str(r#"{"Error":"boom"}"#).unwrap();
+        match back {
+            Response::Error(error) => {
+                assert_eq!(error.kind, ErrorKind::Other);
+                assert_eq!(error.message, "boom");
+            }
+            _ => panic!("expected an error response"),
+        }
     }
 
     #[test]
