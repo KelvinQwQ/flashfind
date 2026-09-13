@@ -12,7 +12,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use flashfind::protocol::{ErrorKind, Request, Response};
-use flashfind::SearchResult;
+use flashfind::{SearchResult, SortKey};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
 use std::sync::mpsc;
@@ -37,6 +37,7 @@ struct QueryRequest {
     generation: u64,
     query: String,
     offset: usize,
+    sort: SortKey,
 }
 
 struct QueryResponse {
@@ -55,6 +56,7 @@ struct App {
     mode: Mode,
     rename: String,
     submitted_query: String,
+    sort: SortKey,
     generation: u64,
     changed_at: Instant,
     query_sender: mpsc::Sender<QueryRequest>,
@@ -74,6 +76,7 @@ impl App {
             mode: Mode::Search,
             rename: String::new(),
             submitted_query: String::new(),
+            sort: SortKey::Relevance,
             generation: 0,
             changed_at: Instant::now(),
             query_sender,
@@ -94,6 +97,19 @@ impl App {
         self.loading_more = false;
     }
 
+    /// Cycles the result ordering and forces the next poll to re-query.
+    fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            SortKey::Relevance => SortKey::Name,
+            SortKey::Name => SortKey::Size,
+            SortKey::Size => SortKey::Modified,
+            SortKey::Modified => SortKey::Relevance,
+        };
+        self.submitted_query.clear();
+        self.query_changed();
+        self.status = format!("排序：{}", sort_label(self.sort));
+    }
+
     fn load_more(&mut self) {
         if !self.has_more || self.loading_more || self.query.trim().is_empty() {
             return;
@@ -103,6 +119,7 @@ impl App {
             generation: self.generation,
             query: self.query.clone(),
             offset: self.results.len(),
+            sort: self.sort,
         });
     }
 
@@ -124,9 +141,17 @@ impl App {
                     self.has_more = page.has_more;
                     self.selected = self.selected.min(self.results.len().saturating_sub(1));
                     self.status = if self.has_more {
-                        format!("已加载 {} 个结果；继续向下可加载更多", self.results.len())
+                        format!(
+                            "已加载 {} 个结果 · 排序:{}；继续向下可加载更多",
+                            self.results.len(),
+                            sort_label(self.sort)
+                        )
                     } else {
-                        format!("{} 个结果", self.results.len())
+                        format!(
+                            "{} 个结果 · 排序:{}",
+                            self.results.len(),
+                            sort_label(self.sort)
+                        )
                     };
                 }
                 Err(error) => {
@@ -156,7 +181,18 @@ impl App {
             generation: self.generation,
             query: self.query.clone(),
             offset: 0,
+            sort: self.sort,
         });
+    }
+}
+
+/// Human-readable label for the current ordering.
+fn sort_label(sort: SortKey) -> &'static str {
+    match sort {
+        SortKey::Relevance => "相关度",
+        SortKey::Name => "名称",
+        SortKey::Size => "大小",
+        SortKey::Modified => "时间",
     }
 }
 
@@ -174,6 +210,7 @@ fn start_query_worker() -> (mpsc::Sender<QueryRequest>, mpsc::Receiver<QueryResp
                 query: request.query,
                 offset: request.offset,
                 limit: TUI_PAGE_SIZE,
+                sort: request.sort,
             }) {
                 Ok(Response::Results(results)) => Ok(results.into_page()),
                 Ok(Response::Error(error)) => Err(match error.kind {

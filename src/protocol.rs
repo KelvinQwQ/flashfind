@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::{SearchPage, SearchResult};
+use crate::index::{SearchPage, SearchResult, SortKey};
 
 /// Bumped whenever the wire format changes incompatibly.
 pub const IPC_PROTOCOL_VERSION: u16 = 8;
@@ -21,6 +21,8 @@ pub enum Request {
         query: String,
         offset: usize,
         limit: usize,
+        #[serde(default)]
+        sort: SortKey,
     },
     Delete {
         path: String,
@@ -183,6 +185,7 @@ mod tests {
                 query: "报告 & *.pdf".into(),
                 offset: 20,
                 limit: 50,
+                sort: SortKey::Size,
             },
         };
         let json = serde_json::to_string(&wire).unwrap();
@@ -192,9 +195,11 @@ mod tests {
                 query,
                 offset,
                 limit,
+                sort,
             } => {
                 assert_eq!(query, "报告 & *.pdf");
                 assert_eq!((offset, limit), (20, 50));
+                assert_eq!(sort, SortKey::Size);
             }
             _ => panic!("wrong request variant"),
         }

@@ -54,19 +54,27 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
             query,
             offset,
             limit,
-        } => match index.search_expression_page(&query, offset, limit.clamp(1, MAX_SEARCH_LIMIT)) {
-            Ok(results) => Response::Results(SearchReply::Page(results)),
-            Err(error) => {
-                // A malformed expression is a user error; anything else is a
-                // server-side failure worth surfacing differently.
-                let kind = if error.downcast_ref::<QuerySyntaxError>().is_some() {
-                    ErrorKind::Query
-                } else {
-                    ErrorKind::Internal
-                };
-                Response::error(kind, error.to_string())
+            sort,
+        } => {
+            match index.search_expression_page(
+                &query,
+                offset,
+                limit.clamp(1, MAX_SEARCH_LIMIT),
+                sort,
+            ) {
+                Ok(results) => Response::Results(SearchReply::Page(results)),
+                Err(error) => {
+                    // A malformed expression is a user error; anything else is a
+                    // server-side failure worth surfacing differently.
+                    let kind = if error.downcast_ref::<QuerySyntaxError>().is_some() {
+                        ErrorKind::Query
+                    } else {
+                        ErrorKind::Internal
+                    };
+                    Response::error(kind, error.to_string())
+                }
             }
-        },
+        }
         Request::Delete { path } => match trash.trash(Path::new(&path)) {
             Ok(_) => Response::Ok("moved to trash (Ctrl-Z to undo)".into()),
             Err(error) => Response::error(ErrorKind::Io, error.to_string()),
@@ -104,6 +112,7 @@ fn operation<E: std::fmt::Display>(result: std::result::Result<(), E>, success: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flashfind::index::SortKey;
 
     fn fixture(label: &str) -> std::path::PathBuf {
         let nonce = std::time::SystemTime::now()
@@ -133,6 +142,7 @@ mod tests {
                 query: query.into(),
                 offset: 0,
                 limit: 10,
+                sort: SortKey::Relevance,
             },
             Context {
                 index,

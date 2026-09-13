@@ -97,6 +97,21 @@ pub struct DatabaseStats {
     pub page_count: u64,
 }
 
+/// Ordering applied to a result page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortKey {
+    /// Most matched query terms first, then path (default).
+    #[default]
+    Relevance,
+    /// Path ascending.
+    Name,
+    /// Largest file first.
+    Size,
+    /// Most recently modified first.
+    Modified,
+}
+
 /// Memoized ranking for the most recently paged expression.
 ///
 /// `data_version` is SQLite's cross-connection revision counter: it changes
@@ -105,6 +120,7 @@ pub struct DatabaseStats {
 /// [`Index::invalidate_page_cache`] explicitly.
 pub(super) struct PageCache {
     pub(super) expression: String,
+    pub(super) sort: SortKey,
     pub(super) data_version: i64,
     pub(super) results: Vec<SearchResult>,
     /// True when the ranking is known to be the complete match set.

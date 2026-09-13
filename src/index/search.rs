@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
 use super::query::{parse_expression, Expr};
-use super::{Index, Kind, PageCache, SearchPage, SearchResult};
+use super::{Index, Kind, PageCache, SearchPage, SearchResult, SortKey};
 
 /// Upper bound on a paged result window. Matches the historical CLI ceiling so
 /// `--offset` beyond it cannot silently walk a larger list.
@@ -131,9 +131,22 @@ impl Index {
             .collect())
     }
 
-    /// Evaluates a parsed query expression. `&` intersects, `|` unions, and
-    /// results are ranked by how many terms matched.
+    /// Evaluates a parsed query expression, most relevant matches first.
     pub fn search_expression(&self, expression: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_expression_sorted(expression, limit, SortKey::Relevance)
+    }
+
+    /// Evaluates a parsed query expression and orders the result by `sort`.
+    ///
+    /// Ranking happens over a bounded candidate window (`limit * 4`, capped at
+    /// 40k), so a metadata sort orders the matches found within that window
+    /// rather than every match in the index.
+    pub fn search_expression_sorted(
+        &self,
+        expression: &str,
+        limit: usize,
+        sort: SortKey,
+    ) -> Result<Vec<SearchResult>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -145,7 +158,7 @@ impl Index {
             .evaluate(&parsed, candidate_limit)?
             .into_values()
             .collect::<Vec<_>>();
-        results.sort_by_key(|(_, matches)| std::cmp::Reverse(*matches));
+        sort_results(&mut results, sort);
         Ok(results
             .into_iter()
             .take(limit)
@@ -222,6 +235,7 @@ impl Index {
         expression: &str,
         offset: usize,
         limit: usize,
+        sort: SortKey,
     ) -> Result<SearchPage> {
         if limit == 0 {
             return Ok(SearchPage {
@@ -241,7 +255,11 @@ impl Index {
         let (rebuild, already_partial) = {
             let cache = self.page_cache.borrow();
             match cache.as_ref() {
-                Some(entry) if entry.expression == expression && entry.data_version == version => {
+                Some(entry)
+                    if entry.expression == expression
+                        && entry.sort == sort
+                        && entry.data_version == version =>
+                {
                     let sufficient = entry.complete || entry.results.len() >= requested;
                     (!sufficient, true)
                 }
@@ -254,10 +272,11 @@ impl Index {
             } else {
                 requested
             };
-            let results = self.search_expression(expression, target)?;
+            let results = self.search_expression_sorted(expression, target, sort)?;
             let complete = results.len() < target;
             *self.page_cache.borrow_mut() = Some(PageCache {
                 expression: expression.to_owned(),
+                sort,
                 data_version: version,
                 results,
                 complete,
@@ -282,6 +301,26 @@ fn search_result((path, kind, size, modified, _, _): Candidate) -> SearchResult 
         kind,
         size,
         modified,
+    }
+}
+
+/// Orders ranked results. Every key falls back to the path so paging is stable.
+fn sort_results(results: &mut [(SearchResult, u16)], sort: SortKey) {
+    match sort {
+        SortKey::Relevance => {
+            results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)))
+        }
+        SortKey::Name => results.sort_by(|a, b| a.0.path.cmp(&b.0.path)),
+        SortKey::Size => results.sort_by(|a, b| {
+            b.0.size
+                .cmp(&a.0.size)
+                .then_with(|| a.0.path.cmp(&b.0.path))
+        }),
+        SortKey::Modified => results.sort_by(|a, b| {
+            b.0.modified
+                .cmp(&a.0.modified)
+                .then_with(|| a.0.path.cmp(&b.0.path))
+        }),
     }
 }
 

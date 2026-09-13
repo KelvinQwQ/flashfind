@@ -3,6 +3,7 @@
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
 use flashfind::protocol::Request;
+use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -50,9 +51,13 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
             KeyCode::Char('z') if modifiers.contains(KeyModifiers::CONTROL) => {
                 send_request_status(app, Request::Undo);
             }
+            KeyCode::Char('s') if modifiers.contains(KeyModifiers::CONTROL) => app.cycle_sort(),
             KeyCode::F(2) => {
                 if let Some(path) = app.selected_path() {
-                    app.rename = path;
+                    app.rename = Path::new(&path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or(path);
                     app.mode = Mode::Rename;
                 }
             }
@@ -73,8 +78,8 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
                 pop_grapheme(&mut app.rename);
             }
             KeyCode::Enter => {
-                let target = app.rename.clone();
                 if let Some(from) = app.selected_path() {
+                    let target = rename_target(&from, &app.rename);
                     operate(app, |_| Request::Rename { from, to: target });
                 }
                 app.mode = Mode::Search;
@@ -113,6 +118,19 @@ fn pop_grapheme(text: &mut String) {
     if let Some((offset, _)) = text.grapheme_indices(true).next_back() {
         text.truncate(offset);
     }
+}
+
+/// Resolves a rename input. An absolute path replaces the whole path; a bare
+/// name is joined to the original entry's directory.
+fn rename_target(from: &str, input: &str) -> String {
+    let candidate = Path::new(input);
+    if candidate.is_absolute() {
+        return input.to_owned();
+    }
+    Path::new(from)
+        .parent()
+        .map(|parent| parent.join(candidate).to_string_lossy().into_owned())
+        .unwrap_or_else(|| input.to_owned())
 }
 
 pub(super) fn input_tail(text: &str, max_width: usize) -> String {
@@ -184,4 +202,16 @@ mod tests {
         assert!(literals.contains(&".pdf".chars().collect()));
         assert!(literals.contains(&"final".chars().collect()));
     }
+}
+
+#[test]
+fn rename_input_joins_relative_names_to_the_original_directory() {
+    assert_eq!(
+        rename_target("/home/user/report.txt", "final.txt"),
+        "/home/user/final.txt"
+    );
+    assert_eq!(
+        rename_target("/home/user/report.txt", "/tmp/elsewhere.txt"),
+        "/tmp/elsewhere.txt"
+    );
 }

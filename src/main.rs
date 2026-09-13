@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use flashfind::protocol::{Request, Response};
 use flashfind::trash::TrashBin;
-use flashfind::{default_roots, Index};
+use flashfind::{default_roots, Index, SortKey};
 use std::path::PathBuf;
 
 use cli::{
@@ -37,7 +37,8 @@ fn main() -> Result<()> {
             limit,
             offset,
             json,
-        } => run_search(query, limit, offset, json),
+            sort,
+        } => run_search(query, limit, offset, json, sort.into()),
         Command::Open { path } => run_request(Request::Open {
             path: path_text(path),
         }),
@@ -106,7 +107,7 @@ fn run_index(roots: Vec<PathBuf>) -> Result<()> {
     print_root_rows(&index)
 }
 
-fn run_search(query: String, limit: usize, offset: usize, json: bool) -> Result<()> {
+fn run_search(query: String, limit: usize, offset: usize, json: bool, sort: SortKey) -> Result<()> {
     if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
         bail!("--limit must be between 1 and {MAX_SEARCH_LIMIT}");
     }
@@ -115,6 +116,7 @@ fn run_search(query: String, limit: usize, offset: usize, json: bool) -> Result<
         query,
         offset,
         limit,
+        sort,
     })? {
         Response::Results(page) => {
             let page = page.into_page();

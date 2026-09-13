@@ -8,7 +8,7 @@
 //! cargo run --release --example search_bench -- /path/to/corpus
 //! ```
 
-use flashfind::Index;
+use flashfind::{Index, SortKey};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -45,9 +45,9 @@ fn main() -> anyhow::Result<()> {
     for (label, query, limit, offset) in CASES {
         let mut cold = Vec::with_capacity(COLD_ITERATIONS);
         for _ in 0..COLD_ITERATIONS {
-            black_box(index.search_expression_page(FLUSH, 0, 1)?);
+            black_box(index.search_expression_page(FLUSH, 0, 1, SortKey::Relevance)?);
             let start = Instant::now();
-            let page = index.search_expression_page(query, *offset, *limit)?;
+            let page = index.search_expression_page(query, *offset, *limit, SortKey::Relevance)?;
             black_box(&page);
             cold.push(start.elapsed().as_secs_f64() * 1_000.0);
         }
@@ -56,11 +56,11 @@ fn main() -> anyhow::Result<()> {
 
         // Repeated identical pages reuse the memoized ranking: this is what
         // scrolling and re-typing the same query actually cost.
-        black_box(index.search_expression_page(query, *offset, *limit)?);
+        black_box(index.search_expression_page(query, *offset, *limit, SortKey::Relevance)?);
         let mut warm = Vec::with_capacity(ITERATIONS);
         for _ in 0..ITERATIONS {
             let start = Instant::now();
-            black_box(index.search_expression_page(query, *offset, *limit)?);
+            black_box(index.search_expression_page(query, *offset, *limit, SortKey::Relevance)?);
             warm.push(start.elapsed().as_secs_f64() * 1_000.0);
         }
         warm.sort_by(f64::total_cmp);
@@ -78,12 +78,12 @@ fn main() -> anyhow::Result<()> {
     // access pattern a TUI produces. The first page is cheap; the first page
     // beyond it fills the window once; every later page is a slice.
     println!("\nscroll 'alpha' in 200-row pages (cold start)");
-    black_box(index.search_expression_page(FLUSH, 0, 1)?);
+    black_box(index.search_expression_page(FLUSH, 0, 1, SortKey::Relevance)?);
     let mut offset = 0;
     let mut total = 0.0_f64;
     while offset <= 4000 {
         let start = Instant::now();
-        let page = index.search_expression_page("alpha", offset, 200)?;
+        let page = index.search_expression_page("alpha", offset, 200, SortKey::Relevance)?;
         let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
         total += elapsed;
         print!("{offset:>5}:{elapsed:>7.3}  ");

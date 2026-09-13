@@ -46,6 +46,9 @@ pub(crate) enum Command {
         /// Emit a JSON page instead of one path per line, for scripts.
         #[arg(long)]
         json: bool,
+        /// Result ordering.
+        #[arg(long, value_enum, default_value_t = SortArg::Relevance)]
+        sort: SortArg,
     },
     /// Open a path with the system default application.
     Open { path: PathBuf },
@@ -70,6 +73,25 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: MaintenanceAction,
     },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum SortArg {
+    Relevance,
+    Name,
+    Size,
+    Modified,
+}
+
+impl From<SortArg> for flashfind::SortKey {
+    fn from(value: SortArg) -> Self {
+        match value {
+            SortArg::Relevance => flashfind::SortKey::Relevance,
+            SortArg::Name => flashfind::SortKey::Name,
+            SortArg::Size => flashfind::SortKey::Size,
+            SortArg::Modified => flashfind::SortKey::Modified,
+        }
+    }
 }
 
 #[derive(Subcommand)]

@@ -189,10 +189,14 @@ fn pages_results_and_reports_root_entry_count() {
         fs::write(dir.join(format!("page-{number}.txt")), "x").unwrap();
     }
     index.index_root(&dir).unwrap();
-    let first = index.search_expression_page("page", 0, 3).unwrap();
+    let first = index
+        .search_expression_page("page", 0, 3, SortKey::Relevance)
+        .unwrap();
     assert_eq!(first.results.len(), 3);
     assert!(first.has_more);
-    let second = index.search_expression_page("page", 3, 3).unwrap();
+    let second = index
+        .search_expression_page("page", 3, 3, SortKey::Relevance)
+        .unwrap();
     assert_eq!(second.results.len(), 3);
     assert!(second.has_more);
     let roots = index.root_summaries().unwrap();
@@ -428,7 +432,7 @@ fn page_cache_is_invalidated_by_writes() {
     index.index_root(&root).unwrap();
     assert_eq!(
         index
-            .search_expression_page("cached", 0, 10)
+            .search_expression_page("cached", 0, 10, SortKey::Relevance)
             .unwrap()
             .results
             .len(),
@@ -438,7 +442,9 @@ fn page_cache_is_invalidated_by_writes() {
     let added = root.join("cached-3.txt");
     fs::write(&added, "x").unwrap();
     index.refresh_paths(vec![added.clone()], &root).unwrap();
-    let after = index.search_expression_page("cached", 0, 10).unwrap();
+    let after = index
+        .search_expression_page("cached", 0, 10, SortKey::Relevance)
+        .unwrap();
     assert_eq!(after.results.len(), 3);
     assert!(after.results.iter().any(|result| result.path == added));
     let _ = fs::remove_dir_all(root);
@@ -470,7 +476,9 @@ fn paged_results_match_the_full_ranking() {
     let mut paged = Vec::new();
     let mut offset = 0;
     loop {
-        let page = index.search_expression_page("paged", offset, 3).unwrap();
+        let page = index
+            .search_expression_page("paged", offset, 3, SortKey::Relevance)
+            .unwrap();
         paged.extend(page.results.iter().map(|result| result.path.clone()));
         if !page.has_more || page.results.is_empty() {
             break;
@@ -553,5 +561,69 @@ fn removes_a_registered_root_and_its_entries() {
     assert!(index.search("removable", 10).unwrap().is_empty());
     // Removing an unregistered root is a no-op, not an error.
     assert!(!index.remove_root(&root).unwrap());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn parses_parentheses_with_correct_precedence() {
+    assert_eq!(
+        parse_expression("(a | b) & c").unwrap(),
+        Expr::And(vec![
+            Expr::Or(vec![Expr::Term("a".into()), Expr::Term("b".into())]),
+            Expr::Term("c".into()),
+        ])
+    );
+    assert_eq!(
+        parse_expression("a & (b | c)").unwrap(),
+        Expr::And(vec![
+            Expr::Term("a".into()),
+            Expr::Or(vec![Expr::Term("b".into()), Expr::Term("c".into())]),
+        ])
+    );
+    assert_eq!(parse_expression("((a))").unwrap(), Expr::Term("a".into()));
+    assert!(parse_expression("(a | b").is_err());
+    assert!(parse_expression("()").is_err());
+    assert!(parse_expression("a & (b | )").is_err());
+}
+
+#[test]
+fn sorts_results_by_name_and_size() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-sort-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("sorted-b.txt"), vec![0_u8; 30]).unwrap();
+    fs::write(root.join("sorted-a.txt"), vec![0_u8; 10]).unwrap();
+    fs::write(root.join("sorted-c.txt"), vec![0_u8; 20]).unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+
+    let by_name = index
+        .search_expression_sorted("sorted", 10, SortKey::Name)
+        .unwrap()
+        .into_iter()
+        .map(|result| {
+            result
+                .path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(by_name, ["sorted-a.txt", "sorted-b.txt", "sorted-c.txt"]);
+
+    let by_size = index
+        .search_expression_sorted("sorted", 10, SortKey::Size)
+        .unwrap()
+        .into_iter()
+        .map(|result| result.size)
+        .collect::<Vec<_>>();
+    assert_eq!(by_size, [30, 20, 10]);
     let _ = fs::remove_dir_all(root);
 }

@@ -12,7 +12,8 @@ pub mod trash;
 
 pub use config::Config;
 pub use index::{
-    DatabaseStats, Index, IndexStats, IndexedRoot, Kind, QuerySyntaxError, SearchPage, SearchResult,
+    DatabaseStats, Index, IndexStats, IndexedRoot, Kind, QuerySyntaxError, SearchPage,
+    SearchResult, SortKey,
 };
 pub use trash::{TrashBin, TrashedEntry};
 

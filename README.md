@@ -125,18 +125,20 @@ report quarterly       # 空格为 AND
 report & quarterly     # 显式 AND
 invoice | receipt      # OR
 "2025 final" & *.pdf  # 引号内为一个词组
+(report | invoice) & final   # 括号分组
 ```
 
-`&` 的优先级高于 `|`；暂不支持括号。没有通配符的词按“包含”匹配；带 `*` 或 `?` 的词按完整**条目名称**的 glob 匹配。目录名命中时只返回该目录，绝不会因为父目录命中而返回其所有子文件。短关键词、`*`、`?` 等纯通配符也是合法的实时查询：后台会根据模式选取 FTS 三元组、受限 LIKE 或最小长度筛选，并始终限制候选数；非法表达式会在状态栏提示，不会让 TUI 退出。
+`&` 的优先级高于 `|`，括号可显式覆盖优先级。没有通配符的词按“包含”匹配；带 `*` 或 `?` 的词按完整**条目名称**的 glob 匹配。目录名命中时只返回该目录，绝不会因为父目录命中而返回其所有子文件。短关键词、`*`、`?` 等纯通配符也是合法的实时查询：后台会根据模式选取 FTS 三元组、受限 LIKE 或最小长度筛选，并始终限制候选数；非法表达式会在状态栏提示，不会让 TUI 退出。
 
 | 按键 | 操作 |
 |---|---|
 | `↑` / `↓`、`PageUp` / `PageDown` | 选择结果 |
 | `Enter` | 用系统默认程序打开所选文件/目录 |
 | `Shift+Enter` | 用系统文件管理器打开所选条目的所在目录 |
-| `F2` | 重命名（输入完整目标路径后回车） |
+| `F2` | 重命名（预填文件名，也可输入完整路径） |
 | `Delete` | 移入回收站，随后需 `y` 或 `Enter` 确认 |
 | `Ctrl-Z` | 撤销最近一次删除（从回收站恢复） |
+| `Ctrl-S` | 切换排序：相关度 → 名称 → 大小 → 时间 |
 | `Backspace` / `Ctrl-H` | 删除一个完整 Unicode 字素（中文、emoji 也不会被截断） |
 | `Esc` / `Ctrl-C` | 退出 TUI；后台服务继续运行 |
 
@@ -172,6 +174,7 @@ flashfind search 'report & quarterly'
 flashfind search report --limit 10000
 flashfind search report --limit 1000 --offset 1000
 flashfind search report --json          # 结构化输出，便于脚本消费
+flashfind search report --sort size     # 排序：relevance|name|size|modified
 
 # 通过服务执行文件操作（与 TUI 语义一致；delete 可恢复）
 flashfind open ~/Documents/report.pdf

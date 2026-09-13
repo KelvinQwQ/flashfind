@@ -221,7 +221,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
         .split(frame.area());
     let title = match app.mode {
         Mode::Search => " 搜索（& / |，支持 * 与 ?，引号支持词组） ",
-        Mode::Rename => " 重命名：输入完整目标路径并回车 ",
+        Mode::Rename => " 重命名：输入文件名并回车（也可输入完整路径） ",
         Mode::ConfirmDelete => " 确认删除：按 y/回车确认，其他键取消 ",
     };
     let text = match app.mode {
@@ -258,7 +258,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
     );
     frame.render_widget(
         Paragraph::new(format!(
-            " {}  │ ↑↓ 选择 · ↵ 打开 · F2 改名 · Del 删除 · Ctrl-Z 撤销 · Esc 退出",
+            " {}  │ ↑↓ 选择 · ↵ 打开 · F2 改名 · Del 删除 · Ctrl-Z 撤销 · Ctrl-S 排序 · Esc 退出",
             app.status
         ))
         .wrap(Wrap { trim: true }),
