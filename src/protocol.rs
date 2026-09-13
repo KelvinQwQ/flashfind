@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::index::{SearchPage, SearchResult};
 
 /// Bumped whenever the wire format changes incompatibly.
-pub const IPC_PROTOCOL_VERSION: u16 = 7;
+pub const IPC_PROTOCOL_VERSION: u16 = 8;
 
 #[derive(Serialize, Deserialize)]
 pub struct WireRequest {
@@ -35,6 +35,8 @@ pub enum Request {
     OpenParent {
         path: String,
     },
+    /// Restore the most recently trashed path.
+    Undo,
     Shutdown,
 }
 

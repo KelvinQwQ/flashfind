@@ -8,11 +8,13 @@ pub mod config;
 pub mod index;
 pub mod platform;
 pub mod protocol;
+pub mod trash;
 
 pub use config::Config;
 pub use index::{
     DatabaseStats, Index, IndexStats, IndexedRoot, Kind, QuerySyntaxError, SearchPage, SearchResult,
 };
+pub use trash::{TrashBin, TrashedEntry};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;

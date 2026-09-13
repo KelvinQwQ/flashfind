@@ -258,7 +258,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
     );
     frame.render_widget(
         Paragraph::new(format!(
-            " {}  │ ↑↓ 选择 · ↵ 打开 · F2 改名 · Del 删除 · Esc 退出",
+            " {}  │ ↑↓ 选择 · ↵ 打开 · F2 改名 · Del 删除 · Ctrl-Z 撤销 · Esc 退出",
             app.status
         ))
         .wrap(Wrap { trim: true }),
@@ -268,7 +268,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
         let area = centered_rect(66, 20, frame.area());
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new("将永久删除所选文件/目录。\n按 y 或 Enter 确认；其他键取消。")
+            Paragraph::new("将移入回收站（可按 Ctrl-Z 撤销）。\n按 y 或 Enter 确认；其他键取消。")
                 .block(Block::default().borders(Borders::ALL).title(" 删除确认 "))
                 .wrap(Wrap { trim: true }),
             area,

@@ -10,6 +10,7 @@ pub(crate) use manage::{
 
 use anyhow::{bail, Context, Result};
 use flashfind::protocol::{ErrorKind, Response, WatcherHealth, WireRequest};
+use flashfind::trash::TrashBin;
 use flashfind::{default_roots, Index};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
@@ -63,6 +64,7 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
     let writer_roots = roots.clone();
     let server_token = token.clone();
     let watcher_health = Arc::new(Mutex::new(WatcherHealth::default()));
+    let trash = Arc::new(TrashBin::open_default()?);
     let writer_health = Arc::clone(&watcher_health);
     thread::spawn(move || {
         if let Err(error) = index_writer(writer_roots, verbose, &writer_health) {
@@ -83,6 +85,7 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
         let receiver = Arc::clone(&client_receiver);
         let token = server_token.clone();
         let health = Arc::clone(&watcher_health);
+        let trash = Arc::clone(&trash);
         let shutdown_sender = shutdown_sender.clone();
         thread::spawn(move || {
             let index = match Index::open_default() {
@@ -97,7 +100,7 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
                     Ok(stream) => stream,
                     Err(_) => return,
                 };
-                match handle_client(stream, &index, &token, &health) {
+                match handle_client(stream, &index, &token, &health, &trash) {
                     Ok(true) => {
                         let _ = shutdown_sender.send(());
                         return;
@@ -413,6 +416,7 @@ pub(crate) fn handle_client(
     index: &Index,
     token: &str,
     health: &Arc<Mutex<WatcherHealth>>,
+    trash: &TrashBin,
 ) -> Result<bool> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     let mut line = String::new();
@@ -425,7 +429,14 @@ pub(crate) fn handle_client(
         )?;
         return Ok(false);
     }
-    let outcome = service::execute(wire.request, index, health)?;
+    let outcome = service::execute(
+        wire.request,
+        service::Context {
+            index,
+            health,
+            trash,
+        },
+    )?;
     write_response(&mut stream, &outcome.response)?;
     Ok(outcome.shutdown)
 }

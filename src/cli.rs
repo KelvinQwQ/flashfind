@@ -46,11 +46,29 @@ pub(crate) enum Command {
     },
     /// Show roots registered for background indexing.
     Roots,
+    /// Inspect or restore paths removed through FlashFind.
+    Trash {
+        #[command(subcommand)]
+        action: Option<TrashAction>,
+    },
     /// Inspect or reduce local SQLite storage. Compact requires daemon stopped.
     Maintenance {
         #[command(subcommand)]
         action: MaintenanceAction,
     },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TrashAction {
+    /// List trashed paths, newest first (the default).
+    List,
+    /// Restore the newest entry, or the entry with the given id.
+    Restore {
+        /// Trash id to restore; omit to restore the newest entry.
+        id: Option<String>,
+    },
+    /// Permanently delete everything in the trash.
+    Purge,
 }
 
 #[derive(Subcommand)]

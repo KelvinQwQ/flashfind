@@ -239,7 +239,13 @@ fn operate(app: &mut App, build: impl FnOnce(String) -> Request) {
     let Some(path) = app.selected_path() else {
         return;
     };
-    match send_request(build(path)) {
+    send_request_status(app, build(path));
+}
+
+/// Sends one request and folds the outcome into the status line, refreshing the
+/// result list when the index may have changed.
+fn send_request_status(app: &mut App, request: Request) {
+    match send_request(request) {
         Ok(Response::Ok(message)) => {
             app.status = message;
             app.submitted_query.clear();

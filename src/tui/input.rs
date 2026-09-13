@@ -6,7 +6,7 @@ use flashfind::protocol::Request;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{operate, App, Mode};
+use super::{operate, send_request_status, App, Mode};
 
 pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
     match app.mode {
@@ -46,6 +46,9 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
                 if app.selected_path().is_some() {
                     app.mode = Mode::ConfirmDelete;
                 }
+            }
+            KeyCode::Char('z') if modifiers.contains(KeyModifiers::CONTROL) => {
+                send_request_status(app, Request::Undo);
             }
             KeyCode::F(2) => {
                 if let Some(path) = app.selected_path() {

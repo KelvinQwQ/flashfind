@@ -135,7 +135,8 @@ invoice | receipt      # OR
 | `Enter` | 用系统默认程序打开所选文件/目录 |
 | `Shift+Enter` | 用系统文件管理器打开所选条目的所在目录 |
 | `F2` | 重命名（输入完整目标路径后回车） |
-| `Delete` | 删除，随后需 `y` 或 `Enter` 确认 |
+| `Delete` | 移入回收站，随后需 `y` 或 `Enter` 确认 |
+| `Ctrl-Z` | 撤销最近一次删除（从回收站恢复） |
 | `Backspace` / `Ctrl-H` | 删除一个完整 Unicode 字素（中文、emoji 也不会被截断） |
 | `Esc` / `Ctrl-C` | 退出 TUI；后台服务继续运行 |
 

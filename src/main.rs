@@ -9,15 +9,16 @@ mod tui;
 use anyhow::{bail, Result};
 use clap::Parser;
 use flashfind::protocol::{Request, Response};
+use flashfind::trash::TrashBin;
 use flashfind::{default_roots, Index};
 use std::path::PathBuf;
 
-use cli::{Cli, Command, DaemonAction, MaintenanceAction, MAX_SEARCH_LIMIT};
+use cli::{Cli, Command, DaemonAction, MaintenanceAction, TrashAction, MAX_SEARCH_LIMIT};
 use client::{daemon_is_listening, send_request};
 use daemon::{
     daemon_status, ensure_daemon, print_daemon_log, run_daemon, start_daemon, stop_daemon,
 };
-use format::{kind_code, print_database_stats};
+use format::{format_modified, kind_code, print_database_stats};
 use tui::run_tui;
 
 fn main() -> Result<()> {
@@ -35,6 +36,7 @@ fn main() -> Result<()> {
             offset,
         } => run_search(query, limit, offset),
         Command::Roots => run_roots(),
+        Command::Trash { action } => run_trash(action),
         Command::Maintenance { action } => run_maintenance(action),
     }
 }
@@ -125,6 +127,41 @@ fn print_root_rows(index: &Index) -> Result<()> {
         println!("{:>10}  {}", root.entries, root.path.display());
     }
     Ok(())
+}
+
+fn run_trash(action: Option<TrashAction>) -> Result<()> {
+    let bin = TrashBin::open_default()?;
+    match action.unwrap_or(TrashAction::List) {
+        TrashAction::List => {
+            let entries = bin.list()?;
+            if entries.is_empty() {
+                println!("trash is empty");
+                return Ok(());
+            }
+            for entry in entries {
+                println!(
+                    "{}  {}  {}",
+                    entry.id,
+                    format_modified(Some(entry.trashed_at)),
+                    entry.original.display()
+                );
+            }
+            Ok(())
+        }
+        TrashAction::Restore { id } => {
+            let entry = bin.restore(id.as_deref())?;
+            println!("restored {}", entry.original.display());
+            Ok(())
+        }
+        TrashAction::Purge => {
+            let removed = bin.purge()?;
+            println!(
+                "purged {removed} entr{}",
+                if removed == 1 { "y" } else { "ies" }
+            );
+            Ok(())
+        }
+    }
 }
 
 fn run_maintenance(action: MaintenanceAction) -> Result<()> {
