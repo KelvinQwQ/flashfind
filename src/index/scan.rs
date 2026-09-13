@@ -65,6 +65,25 @@ impl Index {
         })
     }
 
+    /// Unregisters a root and deletes its indexed entries.
+    ///
+    /// Returns whether the root was registered. A running daemon notices the
+    /// removal within its reconciliation interval and drops the native watch.
+    pub fn remove_root(&mut self, root: impl AsRef<Path>) -> Result<bool> {
+        self.invalidate_page_cache();
+        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let transaction = self.connection.transaction()?;
+        let existed: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM roots WHERE root = ?1)",
+            [&root],
+            |row| row.get(0),
+        )?;
+        remove_root(&transaction, &root)?;
+        transaction.execute("DELETE FROM roots WHERE root = ?1", [&root])?;
+        transaction.commit()?;
+        Ok(existed)
+    }
+
     fn ensure_root_is_nonoverlapping(&self, candidate: &Path) -> Result<()> {
         for existing in self.indexed_roots()? {
             if existing == candidate {

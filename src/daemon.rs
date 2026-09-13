@@ -263,10 +263,21 @@ pub(crate) fn index_writer(
             }
             Ok(Err(error)) => eprintln!("filesystem watch error: {error}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // `flashfind index <new-root>` can run after the daemon has
-                // started. Discover it here, index it once, and attach a native
-                // watcher without requiring users to restart the service.
-                for root in index.indexed_roots()? {
+                // `flashfind index <new-root>` and `flashfind roots remove` can
+                // run while the daemon is up. Reconcile the watched set with
+                // the database so both are picked up without a restart.
+                let registered = index.indexed_roots()?;
+                let stale = roots
+                    .iter()
+                    .filter(|root| !registered.contains(root))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for root in stale {
+                    let _ = watcher.unwatch(&root);
+                    roots.retain(|watched| watched != &root);
+                    eprintln!("stopped watching removed root {}", root.display());
+                }
+                for root in registered {
                     if roots.contains(&root) || !root.is_dir() {
                         continue;
                     }

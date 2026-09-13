@@ -531,3 +531,27 @@ fn glob_matcher_agrees_with_a_recursive_reference() {
         }
     }
 }
+
+#[test]
+fn removes_a_registered_root_and_its_entries() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-remove-root-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("removable.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    assert_eq!(index.root_summaries().unwrap().len(), 1);
+
+    assert!(index.remove_root(&root).unwrap());
+    assert!(index.root_summaries().unwrap().is_empty());
+    assert!(index.search("removable", 10).unwrap().is_empty());
+    // Removing an unregistered root is a no-op, not an error.
+    assert!(!index.remove_root(&root).unwrap());
+    let _ = fs::remove_dir_all(root);
+}

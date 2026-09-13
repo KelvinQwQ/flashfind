@@ -171,12 +171,25 @@ flashfind index ~/Documents ~/Projects
 flashfind search 'report & quarterly'
 flashfind search report --limit 10000
 flashfind search report --limit 1000 --offset 1000
+flashfind search report --json          # 结构化输出，便于脚本消费
 
-# 查看持久化根目录及每个 root 的实际条目数
+# 通过服务执行文件操作（与 TUI 语义一致；delete 可恢复）
+flashfind open ~/Documents/report.pdf
+flashfind reveal ~/Documents/report.pdf   # 在文件管理器中定位
+flashfind rename ~/a.txt ~/b.txt
+flashfind delete ~/a.txt
+
+# 查看/移除持久化根目录及每个 root 的实际条目数
 flashfind roots
+flashfind roots remove ~/Projects          # daemon 约 2 秒内停止监听该 root
+
+# 回收站：delete 移入这里，默认可恢复
+flashfind trash list
+flashfind trash restore [id]
+flashfind trash purge
 ```
 
-TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。`flashfind index <新目录>` 后，已运行的 daemon 最多在约 2 秒内发现该 root、建立原生监听，无需手动重启。若希望登录时服务已就绪，可由系统登录项启动：
+TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。`flashfind index <新目录>` 后，已运行的 daemon 最多在约 2 秒内发现该 root、建立原生监听，无需手动重启；`flashfind roots remove <目录>` 后同样在约 2 秒内停止监听。若希望登录时服务已就绪，可由系统登录项启动：
 
 - **Linux systemd user unit**：`ExecStart=/绝对路径/flashfind daemon run`，执行 `systemctl --user enable --now flashfind`。
 - **macOS LaunchAgent**：启动命令为 `/绝对路径/flashfind daemon run`。

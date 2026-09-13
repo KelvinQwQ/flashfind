@@ -13,7 +13,9 @@ use flashfind::trash::TrashBin;
 use flashfind::{default_roots, Index};
 use std::path::PathBuf;
 
-use cli::{Cli, Command, DaemonAction, MaintenanceAction, TrashAction, MAX_SEARCH_LIMIT};
+use cli::{
+    Cli, Command, DaemonAction, MaintenanceAction, RootsAction, TrashAction, MAX_SEARCH_LIMIT,
+};
 use client::{daemon_is_listening, send_request};
 use daemon::{
     daemon_status, ensure_daemon, print_daemon_log, run_daemon, start_daemon, stop_daemon,
@@ -34,8 +36,22 @@ fn main() -> Result<()> {
             query,
             limit,
             offset,
-        } => run_search(query, limit, offset),
-        Command::Roots => run_roots(),
+            json,
+        } => run_search(query, limit, offset, json),
+        Command::Open { path } => run_request(Request::Open {
+            path: path_text(path),
+        }),
+        Command::Reveal { path } => run_request(Request::OpenParent {
+            path: path_text(path),
+        }),
+        Command::Rename { from, to } => run_request(Request::Rename {
+            from: path_text(from),
+            to: path_text(to),
+        }),
+        Command::Delete { path } => run_request(Request::Delete {
+            path: path_text(path),
+        }),
+        Command::Roots { action } => run_roots(action),
         Command::Trash { action } => run_trash(action),
         Command::Maintenance { action } => run_maintenance(action),
     }
@@ -90,7 +106,7 @@ fn run_index(roots: Vec<PathBuf>) -> Result<()> {
     print_root_rows(&index)
 }
 
-fn run_search(query: String, limit: usize, offset: usize) -> Result<()> {
+fn run_search(query: String, limit: usize, offset: usize, json: bool) -> Result<()> {
     if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
         bail!("--limit must be between 1 and {MAX_SEARCH_LIMIT}");
     }
@@ -102,6 +118,10 @@ fn run_search(query: String, limit: usize, offset: usize) -> Result<()> {
     })? {
         Response::Results(page) => {
             let page = page.into_page();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+                return Ok(());
+            }
             for result in page.results {
                 println!("{}  {}", kind_code(&result.kind), result.path.display());
             }
@@ -118,8 +138,37 @@ fn run_search(query: String, limit: usize, offset: usize) -> Result<()> {
     }
 }
 
-fn run_roots() -> Result<()> {
-    print_root_rows(&Index::open_default()?)
+fn path_text(path: PathBuf) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Runs one filesystem request through the daemon so CLI side effects share the
+/// exact semantics (trash, watcher refresh) of the TUI.
+fn run_request(request: Request) -> Result<()> {
+    ensure_daemon()?;
+    match send_request(request)? {
+        Response::Ok(message) => {
+            println!("{message}");
+            Ok(())
+        }
+        Response::Error(error) => bail!("{}", error.message),
+        _ => bail!("unexpected service response"),
+    }
+}
+
+fn run_roots(action: Option<RootsAction>) -> Result<()> {
+    match action.unwrap_or(RootsAction::List) {
+        RootsAction::List => print_root_rows(&Index::open_default()?),
+        RootsAction::Remove { path } => {
+            let mut index = Index::open_default()?;
+            if index.remove_root(&path)? {
+                println!("removed {}", path.display());
+            } else {
+                println!("not a registered root: {}", path.display());
+            }
+            Ok(())
+        }
+    }
 }
 
 fn print_root_rows(index: &Index) -> Result<()> {

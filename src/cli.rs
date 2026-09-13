@@ -43,9 +43,23 @@ pub(crate) enum Command {
         /// Skip this many matches before printing, for manual pagination.
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Emit a JSON page instead of one path per line, for scripts.
+        #[arg(long)]
+        json: bool,
     },
-    /// Show roots registered for background indexing.
-    Roots,
+    /// Open a path with the system default application.
+    Open { path: PathBuf },
+    /// Reveal a path in the system file manager.
+    Reveal { path: PathBuf },
+    /// Rename a path (both arguments are full paths).
+    Rename { from: PathBuf, to: PathBuf },
+    /// Move a path to the FlashFind trash (recoverable with `trash restore`).
+    Delete { path: PathBuf },
+    /// Show or remove roots registered for background indexing.
+    Roots {
+        #[command(subcommand)]
+        action: Option<RootsAction>,
+    },
     /// Inspect or restore paths removed through FlashFind.
     Trash {
         #[command(subcommand)]
@@ -56,6 +70,14 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: MaintenanceAction,
     },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RootsAction {
+    /// List registered roots and their entry counts (the default).
+    List,
+    /// Unregister a root and remove its indexed entries.
+    Remove { path: PathBuf },
 }
 
 #[derive(Subcommand)]
