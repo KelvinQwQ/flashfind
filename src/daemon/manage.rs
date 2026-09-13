@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use flashfind::data_dir;
-use flashfind::protocol::{Request, Response, IPC_PROTOCOL_VERSION};
+use flashfind::protocol::{Request, Response, WatcherHealth, IPC_PROTOCOL_VERSION};
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -11,11 +11,11 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::client::{daemon_endpoint, daemon_is_listening, daemon_status_response, send_request};
+use crate::client::{daemon_endpoint, daemon_is_listening, send_request};
+use crate::daemon::paths::{
+    daemon_log_path, daemon_pid, DAEMON_ENDPOINT_NAME, DAEMON_LOG_NAME, DAEMON_PID_NAME,
+};
 
-pub(crate) const DAEMON_LOG_NAME: &str = "daemon.log";
-pub(crate) const DAEMON_PID_NAME: &str = "daemon.pid";
-pub(crate) const DAEMON_ENDPOINT_NAME: &str = "daemon.addr";
 const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 pub(crate) struct DaemonPidFile {
@@ -54,16 +54,17 @@ impl Drop for DaemonPidFile {
     }
 }
 
-pub(crate) fn daemon_log_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join(DAEMON_LOG_NAME))
-}
-
-pub(crate) fn daemon_pid() -> Option<u32> {
-    fs::read_to_string(data_dir().ok()?.join(DAEMON_PID_NAME))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+/// Queries a running daemon for its protocol, version, and watcher health.
+fn daemon_status_response() -> Result<(u16, String, WatcherHealth)> {
+    match send_request(Request::Status)? {
+        Response::Status {
+            protocol,
+            version,
+            watcher,
+        } => Ok((protocol, version, watcher)),
+        Response::Error(error) => bail!("{}", error.message),
+        _ => bail!("unexpected daemon status response"),
+    }
 }
 
 pub(crate) fn daemon_status() -> Result<()> {
@@ -117,6 +118,35 @@ pub(crate) fn daemon_status() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Ensures a compatible daemon is running, starting one if necessary.
+pub(crate) fn ensure_daemon() -> Result<()> {
+    match send_request(Request::Status) {
+        Ok(Response::Status {
+            protocol, version, ..
+        }) if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") => {
+            return Ok(())
+        }
+        Ok(Response::Status {
+            protocol, version, ..
+        }) if protocol == IPC_PROTOCOL_VERSION => {
+            bail!("FlashFind daemon version {version} differs from this CLI ({}); run `flashfind daemon restart`", env!("CARGO_PKG_VERSION"))
+        }
+        Ok(Response::Status {
+            protocol, version, ..
+        }) => {
+            bail!("FlashFind daemon protocol {protocol} (version {version}) is incompatible; restart the background daemon after upgrading")
+        }
+        // An old daemon does not recognize Status. Confirm it answers the
+        // legacy ping, then fail explicitly instead of trying to spawn a new
+        // daemon that cannot bind its already occupied local port.
+        _ if matches!(send_request(Request::Ping), Ok(Response::Pong)) => {
+            bail!("an older FlashFind daemon is still running; restart it so the current binary can migrate and use the new index")
+        }
+        _ => {}
+    }
+    start_daemon(&[], false)
 }
 
 pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {

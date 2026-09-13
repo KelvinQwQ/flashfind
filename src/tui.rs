@@ -19,7 +19,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::client::{ensure_daemon, send_request};
+use crate::client::send_request;
+use crate::daemon::ensure_daemon;
 use draw::draw;
 use input::{handle_key, handle_paste};
 

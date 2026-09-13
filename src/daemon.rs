@@ -1,9 +1,12 @@
 //! Daemon runtime: index writer, watcher event application, and IPC server.
 
 pub(crate) mod manage;
+pub(crate) mod paths;
 mod service;
 
-pub(crate) use manage::{daemon_status, print_daemon_log, start_daemon, stop_daemon};
+pub(crate) use manage::{
+    daemon_status, ensure_daemon, print_daemon_log, start_daemon, stop_daemon,
+};
 
 use anyhow::{bail, Context, Result};
 use flashfind::protocol::{ErrorKind, Response, WatcherHealth, WireRequest};
