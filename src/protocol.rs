@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::index::{IndexedRootStats, SearchPage, SearchResult, SortKey};
 
 /// Bumped whenever the wire format changes incompatibly.
-pub const IPC_PROTOCOL_VERSION: u16 = 9;
+pub const IPC_PROTOCOL_VERSION: u16 = 10;
 
 #[derive(Serialize, Deserialize)]
 pub struct WireRequest {
@@ -27,6 +27,10 @@ pub enum Request {
     /// Rebuild one or more roots through the daemon's writer thread.
     Index {
         roots: Vec<String>,
+    },
+    /// Unregister a root and stop watching it through the daemon's writer thread.
+    RemoveRoot {
+        path: String,
     },
     Delete {
         path: String,
@@ -267,6 +271,22 @@ mod tests {
             back,
             Response::Status { protocol, .. } if protocol == IPC_PROTOCOL_VERSION
         ));
+    }
+
+    #[test]
+    fn remove_root_request_round_trips() {
+        let wire = WireRequest {
+            token: "t".into(),
+            request: Request::RemoveRoot {
+                path: "/tmp/removed-root".into(),
+            },
+        };
+        let json = serde_json::to_string(&wire).unwrap();
+        let back: WireRequest = serde_json::from_str(&json).unwrap();
+        match back.request {
+            Request::RemoveRoot { path } => assert_eq!(path, "/tmp/removed-root"),
+            _ => panic!("wrong request variant"),
+        }
     }
 
     #[test]

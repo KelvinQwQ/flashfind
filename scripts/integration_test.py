@@ -9,6 +9,7 @@ the 5,000-file rename stress test.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import shutil
@@ -138,6 +139,125 @@ def test_lifecycle(binary: pathlib.Path) -> str:
             "post-auto-start watch event",
         )
         return f"lifecycle: restart {pid_one}->{pid_two}; auto-start watcher {elapsed:.2f} ms"
+    finally:
+        s.cleanup()
+
+
+def test_first_run_root_and_cli_paths(binary: pathlib.Path) -> str:
+    s = Sandbox.create(binary, "first-run")
+    try:
+        (s.root / "preexisting-before-start.txt").write_text("seed")
+        # Starting with --root must register and scan existing files even when
+        # `flashfind index` was never run.
+        s.start()
+        wait_for(
+            lambda: "preexisting-before-start"
+            in s.run("search", "preexisting-before-start", "--limit", "5", capture=True).stdout,
+            "first-run --root scan",
+            timeout=10,
+        )
+        roots = json.loads(s.run("roots", "--json", capture=True).stdout)
+        assert any(pathlib.Path(entry["path"]) == s.root for entry in roots), roots
+        status = json.loads(s.run("daemon", "status", "--json", capture=True).stdout)
+        assert status["running"] and status["listening"] and status["compatible"], status
+        assert status["pid"] and status["protocol"] == 10, status
+        assert status["watcher"]["state"] == "healthy", status
+
+        # Registered roots survive a daemon restart without repeating --root.
+        s.run("daemon", "restart")
+        assert "preexisting-before-start" in s.run(
+            "search", "preexisting-before-start", "--limit", "5", capture=True
+        ).stdout
+
+        # Relative file-operation operands resolve against the CLI caller's
+        # cwd, not the daemon's working directory.
+        caller = s.work / "caller"
+        caller.mkdir()
+        victim = caller / "relative-delete.txt"
+        victim.write_text("payload")
+        subprocess.run(
+            [str(binary), "delete", "./relative-delete.txt"],
+            cwd=caller,
+            env=s.env,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        assert not victim.exists()
+        trash_entries = json.loads(s.run("trash", "--json", capture=True).stdout)
+        assert len(trash_entries) == 1, trash_entries
+        assert pathlib.Path(trash_entries[0]["original"]) == victim, trash_entries
+        restored = s.run("trash", "restore", capture=True)
+        assert "restored" in restored.stdout
+        assert victim.read_text() == "payload"
+
+        old = caller / "relative-old.txt"
+        new = caller / "relative-new.txt"
+        old.write_text("rename-payload")
+        renamed = subprocess.run(
+            [str(binary), "rename", "./relative-old.txt", "./relative-new.txt"],
+            cwd=caller,
+            env=s.env,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        assert "renamed to" in renamed.stdout, renamed.stdout
+        assert not old.exists() and new.read_text() == "rename-payload"
+
+        # JSON output is limited to list/status forms with a clear failure.
+        rejected = subprocess.run(
+            [str(binary), "roots", "--json", "remove", str(s.root)],
+            cwd=caller,
+            env=s.env,
+            text=True,
+            capture_output=True,
+        )
+        assert rejected.returncode != 0, rejected
+        assert "--json is only supported" in rejected.stderr, rejected.stderr
+
+        # Malformed IPC JSON gets a typed error response and does not kill IPC.
+        endpoint = (s.data / "flashfind" / "daemon.addr").read_text().strip()
+        host, port = endpoint.rsplit(":", 1)
+        with socket.create_connection((host, int(port)), timeout=5) as connection:
+            connection.sendall(b"{not-json\n")
+            connection.shutdown(socket.SHUT_WR)
+            line = connection.makefile("rb").readline()
+        response = json.loads(line)
+        assert "Error" in response, response
+        assert response["Error"]["kind"] == "other", response
+        assert "malformed" in response["Error"]["message"], response
+        assert "daemon: running" in s.run("daemon", "status", capture=True).stdout
+
+        # Removing a root through the running daemon drops its entries and watch promptly.
+        removed_started = time.monotonic()
+        removed = s.run("roots", "remove", s.root, capture=True)
+        assert "removed" in removed.stdout, removed.stdout
+        wait_for(
+            lambda: json.loads(s.run("roots", "--json", capture=True).stdout) == [],
+            "root removal from database",
+            timeout=5,
+        )
+
+        def rooted_watchers() -> int:
+            for line in s.run("daemon", "status", capture=True).stdout.splitlines():
+                if line.startswith("watcher:"):
+                    return int(line.split("roots ", 1)[1].split(",", 1)[0])
+            raise AssertionError("missing watcher status line")
+
+        # Immediate unwatch through the writer thread; the old 2s reconciliation
+        # fallback would exceed this tight deadline.
+        wait_for(
+            lambda: rooted_watchers() == 0,
+            "root unwatch after remove",
+            timeout=1.5,
+        )
+        removed_elapsed = time.monotonic() - removed_started
+        assert removed_elapsed < 2.0, removed_elapsed
+        return (
+            "first-run --root scan/persistence, relative file ops, JSON CLI, "
+            f"malformed IPC error, IPC root removal ({removed_elapsed * 1000:.0f} ms)"
+        )
     finally:
         s.cleanup()
 
@@ -369,6 +489,7 @@ def main() -> int:
     tests = [
         test_endpoint_isolation,
         test_lifecycle,
+        test_first_run_root_and_cli_paths,
         test_index_and_ipc_hardening,
         test_stale_state,
         test_burst_consistency,

@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use flashfind::ensure_data_dir;
 use flashfind::protocol::{Request, Response, WatcherHealth, IPC_PROTOCOL_VERSION};
+use serde::Serialize;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -15,6 +16,7 @@ use crate::client::{daemon_endpoint, daemon_is_listening, send_request};
 use crate::daemon::paths::{
     daemon_log_path, daemon_pid, DAEMON_ENDPOINT_NAME, DAEMON_LOG_NAME, DAEMON_PID_NAME,
 };
+use crate::format::{is_unsafe_display_char, sanitize_terminal};
 
 const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -111,57 +113,135 @@ fn daemon_status_response() -> Result<(u16, String, WatcherHealth)> {
     }
 }
 
-pub(crate) fn daemon_status() -> Result<()> {
+/// Machine-readable daemon status shared by text and JSON output.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DaemonStatus {
+    pub(crate) running: bool,
+    pub(crate) listening: bool,
+    pub(crate) compatible: bool,
+    pub(crate) pid: Option<u32>,
+    pub(crate) protocol: Option<u16>,
+    pub(crate) version: Option<String>,
+    pub(crate) watcher: Option<WatcherHealth>,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) log: String,
+}
+
+fn collect_daemon_status() -> Result<DaemonStatus> {
+    let log = daemon_log_path()?.display().to_string();
     match daemon_status_response() {
         Ok((protocol, version, watcher)) => {
             let compatible =
                 protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION");
-            println!(
-                "daemon: running{}\nprotocol: {protocol}\nversion: {version}",
-                daemon_pid()
-                    .map(|pid| format!(" (pid {pid})"))
-                    .unwrap_or_default()
-            );
-            println!("compatible: {}", if compatible { "yes" } else { "no" });
-            println!(
-                "watcher: {} (roots {}, overflows {}, queue rescans {})",
-                watcher.state,
-                watcher.watched_roots,
-                watcher.overflow_recoveries,
-                watcher.queue_rescans
-            );
-            if let Some(root) = watcher.initializing_root {
-                println!("initializing root: {root}");
-            }
-            if let Some(watch_ms) = watcher.initial_watch_ms {
-                println!("initial watch setup: {watch_ms} ms");
-            }
-            if let Some(recovery_ms) = watcher.last_recovery_ms {
-                println!("last overflow recovery: {recovery_ms} ms");
-            }
-            println!("endpoint: {}", daemon_endpoint()?);
-            if let Some(last_event) = watcher.last_event_unix_ms {
-                println!("last event unix ms: {last_event}");
-            }
-            if let Some(error) = watcher.last_error {
-                println!("watcher error: {error}");
-            }
-            println!("log: {}", daemon_log_path()?.display());
-            Ok(())
+            let endpoint = daemon_endpoint()?;
+            Ok(DaemonStatus {
+                running: true,
+                listening: true,
+                compatible,
+                pid: daemon_pid(),
+                protocol: Some(protocol),
+                version: Some(version),
+                watcher: Some(watcher),
+                endpoint: Some(endpoint.to_string()),
+                error: None,
+                log,
+            })
         }
-        Err(error) if daemon_is_listening() => {
-            println!("daemon: listening but incompatible or unresponsive");
-            println!("compatible: no");
-            println!("log: {}", daemon_log_path()?.display());
-            eprintln!("status request failed: {error:#}");
-            Ok(())
+        Err(error) if daemon_is_listening() => Ok(DaemonStatus {
+            running: true,
+            listening: true,
+            compatible: false,
+            pid: daemon_pid(),
+            protocol: None,
+            version: None,
+            watcher: None,
+            endpoint: daemon_endpoint().ok().map(|endpoint| endpoint.to_string()),
+            error: Some(format!("{error:#}")),
+            log,
+        }),
+        Err(_) => Ok(DaemonStatus {
+            running: false,
+            listening: false,
+            compatible: false,
+            pid: None,
+            protocol: None,
+            version: None,
+            watcher: None,
+            endpoint: None,
+            error: None,
+            log,
+        }),
+    }
+}
+
+fn print_daemon_status(status: &DaemonStatus) {
+    let log = sanitize_terminal(&status.log);
+    if !status.listening {
+        println!("daemon: stopped");
+        println!("log: {log}");
+        return;
+    }
+    if let (Some(watcher), Some(protocol), Some(version)) =
+        (&status.watcher, status.protocol, status.version.as_deref())
+    {
+        println!(
+            "daemon: running{}",
+            status
+                .pid
+                .map(|pid| format!(" (pid {pid})"))
+                .unwrap_or_default()
+        );
+        println!("protocol: {protocol}");
+        println!("version: {version}");
+        println!(
+            "compatible: {}",
+            if status.compatible { "yes" } else { "no" }
+        );
+        println!(
+            "watcher: {} (roots {}, overflows {}, queue rescans {})",
+            watcher.state,
+            watcher.watched_roots,
+            watcher.overflow_recoveries,
+            watcher.queue_rescans
+        );
+        if let Some(root) = &watcher.initializing_root {
+            println!("initializing root: {}", sanitize_terminal(root));
         }
-        Err(_) => {
-            println!("daemon: stopped");
-            println!("log: {}", daemon_log_path()?.display());
-            Ok(())
+        if let Some(watch_ms) = watcher.initial_watch_ms {
+            println!("initial watch setup: {watch_ms} ms");
+        }
+        if let Some(recovery_ms) = watcher.last_recovery_ms {
+            println!("last overflow recovery: {recovery_ms} ms");
+        }
+        if let Some(endpoint) = &status.endpoint {
+            println!("endpoint: {}", sanitize_terminal(endpoint));
+        }
+        if let Some(last_event) = watcher.last_event_unix_ms {
+            println!("last event unix ms: {last_event}");
+        }
+        if let Some(error) = &watcher.last_error {
+            println!("watcher error: {}", sanitize_terminal(error));
+        }
+        println!("log: {log}");
+    } else {
+        println!("daemon: listening but incompatible or unresponsive");
+        println!("compatible: no");
+        println!("log: {log}");
+        if let Some(error) = &status.error {
+            eprintln!("status request failed: {}", sanitize_terminal(error));
         }
     }
+}
+
+pub(crate) fn daemon_status(json: bool) -> Result<()> {
+    let status = collect_daemon_status()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    print_daemon_status(&status);
+    Ok(())
 }
 
 /// Ensures a compatible daemon is running, starting one if necessary.
@@ -307,38 +387,226 @@ pub(crate) fn rotate_log_if_oversized(path: &Path, max_bytes: u64) -> Result<()>
 
 pub(crate) fn print_daemon_log(lines: usize, follow: bool) -> Result<()> {
     let path = daemon_log_path()?;
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            println!("no daemon log yet: {}", path.display());
+            println!(
+                "no daemon log yet: {}",
+                sanitize_terminal(&path.display().to_string())
+            );
             return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
+    let contents = String::from_utf8_lossy(&bytes);
     let lines = lines.max(1);
     let output = contents.lines().rev().take(lines).collect::<Vec<_>>();
     for line in output.into_iter().rev() {
-        println!("{line}");
+        println!("{}", sanitize_log_text(line));
     }
     if !follow {
         return Ok(());
     }
-    let mut offset = contents.len() as u64;
+    let mut offset = bytes.len() as u64;
+    let mut pending = Vec::new();
     loop {
         thread::sleep(Duration::from_millis(250));
-        let length = fs::metadata(&path)?.len();
-        if length < offset {
-            offset = 0; // daemon restarted and rotated/truncated the log
+        let mut stdout = io::stdout().lock();
+        emit_appended_log(&path, &mut offset, &mut pending, &mut stdout)?;
+    }
+}
+
+/// Tail the log file from `offset`, resetting on rotation/truncation and
+/// emitting valid UTF-8 incrementally while buffering incomplete characters.
+fn emit_appended_log(
+    path: &Path,
+    offset: &mut u64,
+    pending: &mut Vec<u8>,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Daemon restart/rotation can briefly remove the log path; replay
+            // the replacement file from the start once it appears.
+            *offset = 0;
+            pending.clear();
+            return Ok(());
         }
-        if length == offset {
-            continue;
+        Err(error) => return Err(error.into()),
+    };
+    let length = metadata.len();
+    if length < *offset {
+        // Daemon restarted and rotated/truncated the log.
+        *offset = 0;
+        pending.clear();
+    }
+    if length == *offset {
+        return Ok(());
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            *offset = 0;
+            pending.clear();
+            return Ok(());
         }
-        let mut file = fs::File::open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut appended = String::new();
-        file.read_to_string(&mut appended)?;
-        print!("{appended}");
-        io::stdout().flush()?;
-        offset = length;
+        Err(error) => return Err(error.into()),
+    };
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut appended = Vec::new();
+    file.read_to_end(&mut appended)?;
+    *offset += appended.len() as u64;
+    pending.extend_from_slice(&appended);
+    let output = decode_utf8_incremental(pending);
+    if !output.is_empty() {
+        writer.write_all(sanitize_log_text(&output).as_bytes())?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+/// Keeps log line structure while escaping terminal control sequences.
+fn sanitize_log_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character == '\n' {
+            output.push('\n');
+        } else if is_unsafe_display_char(character) {
+            output.extend(character.escape_default());
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+/// Decodes as much valid UTF-8 as possible, keeping an incomplete trailing
+/// sequence in `pending` for the next chunk. Invalid bytes become U+FFFD.
+fn decode_utf8_incremental(pending: &mut Vec<u8>) -> String {
+    let mut output = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                output.push_str(text);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                let valid = std::str::from_utf8(&pending[..valid_up_to])
+                    .expect("valid_up_to marks a valid UTF-8 prefix");
+                output.push_str(valid);
+                match error.error_len() {
+                    None => {
+                        pending.drain(..valid_up_to);
+                        break;
+                    }
+                    Some(invalid_len) => {
+                        output.push('\u{FFFD}');
+                        pending.drain(..valid_up_to + invalid_len);
+                    }
+                }
+            }
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_path(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "flashfind-manage-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn daemon_status_serializes_expected_fields() {
+        let watcher = WatcherHealth {
+            state: "healthy".into(),
+            watched_roots: 2,
+            ..WatcherHealth::default()
+        };
+        let status = DaemonStatus {
+            running: true,
+            listening: true,
+            compatible: true,
+            pid: Some(42),
+            protocol: Some(IPC_PROTOCOL_VERSION),
+            version: Some("1.2.3".into()),
+            watcher: Some(watcher),
+            endpoint: Some("127.0.0.1:1234".into()),
+            error: None,
+            log: "/tmp/daemon.log".into(),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["running"], true);
+        assert_eq!(value["listening"], true);
+        assert_eq!(value["compatible"], true);
+        assert_eq!(value["pid"], 42);
+        assert_eq!(value["protocol"], IPC_PROTOCOL_VERSION);
+        assert_eq!(value["version"], "1.2.3");
+        assert_eq!(value["watcher"]["state"], "healthy");
+        assert_eq!(value["watcher"]["watched_roots"], 2);
+        assert_eq!(value["endpoint"], "127.0.0.1:1234");
+        assert!(value["error"].is_null());
+        assert_eq!(value["log"], "/tmp/daemon.log");
+    }
+
+    #[test]
+    fn log_follow_handles_truncation_and_missing_file() {
+        let path = test_path("follow-truncate");
+        fs::write(&path, b"hello\nworld\n").unwrap();
+        let mut offset = fs::metadata(&path).unwrap().len();
+        let mut pending = Vec::new();
+        let mut output = Vec::new();
+
+        fs::write(&path, b"new\n").unwrap();
+        emit_appended_log(&path, &mut offset, &mut pending, &mut output).unwrap();
+        assert_eq!(output, b"new\n");
+        assert_eq!(offset, 4);
+
+        fs::remove_file(&path).unwrap();
+        emit_appended_log(&path, &mut offset, &mut pending, &mut output).unwrap();
+        assert_eq!(offset, 0);
+
+        fs::write(&path, b"back\n").unwrap();
+        emit_appended_log(&path, &mut offset, &mut pending, &mut output).unwrap();
+        assert_eq!(output, b"new\nback\n");
+        assert_eq!(offset, 5);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn log_follow_buffers_split_utf8_sequences() {
+        let path = test_path("follow-utf8");
+        fs::write(&path, b"").unwrap();
+        let mut offset = 0;
+        let mut pending = Vec::new();
+        let mut output = Vec::new();
+
+        fs::write(&path, [0xE6, 0x8A]).unwrap();
+        emit_appended_log(&path, &mut offset, &mut pending, &mut output).unwrap();
+        assert!(output.is_empty());
+        assert_eq!(offset, 2);
+        assert_eq!(pending, vec![0xE6, 0x8A]);
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0xA5, b'\n']).unwrap();
+        drop(file);
+        emit_appended_log(&path, &mut offset, &mut pending, &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "报\n");
+        assert_eq!(offset, 4);
+        assert!(pending.is_empty());
+        let _ = fs::remove_file(&path);
     }
 }

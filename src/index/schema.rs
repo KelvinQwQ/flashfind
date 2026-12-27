@@ -18,6 +18,16 @@ pub(super) const SCHEMA_VERSION: i64 = 3;
 /// connection setup and the schema can evolve with its own tests. A database
 /// written by a newer build is rejected instead of being silently misread.
 pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
+    let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version > SCHEMA_VERSION {
+        bail!(
+            "index schema version {version} is newer than this FlashFind build supports \
+             ({SCHEMA_VERSION}); upgrade FlashFind instead of downgrading the index"
+        );
+    }
     connection.execute_batch(
         r#"
             CREATE TABLE IF NOT EXISTS files (
@@ -50,13 +60,6 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
             END;
             "#,
     )?;
-    let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version > SCHEMA_VERSION {
-        bail!(
-            "index schema version {version} is newer than this FlashFind build supports \
-             ({SCHEMA_VERSION}); upgrade FlashFind instead of downgrading the index"
-        );
-    }
     if version < 1 {
         migrate_compact_schema(connection)?;
         connection.pragma_update(None, "user_version", 1)?;

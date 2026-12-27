@@ -189,17 +189,21 @@ impl Index {
         // CLI clients can all open a fresh database at once; WAL setup must wait
         // for the first connection rather than immediately returning BUSY.
         connection.busy_timeout(std::time::Duration::from_secs(3))?;
-        let wal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match connection.pragma_update(None, "journal_mode", "WAL") {
-                Ok(()) => break,
-                Err(error)
-                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                        && std::time::Instant::now() < wal_deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let wal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match connection.pragma_update(None, "journal_mode", "WAL") {
+                    Ok(()) => break,
+                    Err(error)
+                        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                            && std::time::Instant::now() < wal_deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(error) => return Err(error).context("could not enable SQLite WAL mode"),
                 }
-                Err(error) => return Err(error).context("could not enable SQLite WAL mode"),
             }
         }
         connection.pragma_update(None, "synchronous", "NORMAL")?;

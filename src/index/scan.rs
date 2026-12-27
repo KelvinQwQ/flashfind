@@ -193,7 +193,9 @@ impl Index {
         };
         let overrides = self.overrides_for(&root_path)?;
         let transaction = self.connection.transaction()?;
-        remove_exact_path(&transaction, &path_text_value)?;
+        let mut delete = transaction.prepare_cached(DELETE_EXACT_PATH_SQL)?;
+        remove_exact_path(&mut delete, &path_text_value)?;
+        drop(delete);
         if path.exists() && !is_excluded(overrides.as_ref(), &path) {
             let mut insert = transaction.prepare_cached(INSERT_SQL)?;
             if let Err(error) = insert_path(&mut insert, &path, &root) {
@@ -219,12 +221,13 @@ impl Index {
         let overrides = self.overrides_for(&root_path)?;
         let transaction = self.connection.transaction()?;
         let mut insert = transaction.prepare_cached(INSERT_SQL)?;
+        let mut delete = transaction.prepare_cached(DELETE_EXACT_PATH_SQL)?;
         for path in paths {
             let path = absolute_normalized(&path)?;
             let Some(path_text_value) = path.to_str().map(str::to_owned) else {
                 continue;
             };
-            remove_exact_path(&transaction, &path_text_value)?;
+            remove_exact_path(&mut delete, &path_text_value)?;
             if path.exists() && !is_excluded(overrides.as_ref(), &path) {
                 if let Err(error) = insert_path(&mut insert, &path, &root) {
                     if !is_skippable_filesystem_error(&error) {
@@ -233,6 +236,7 @@ impl Index {
                 }
             }
         }
+        drop(delete);
         drop(insert);
         transaction.commit()?;
         Ok(())
@@ -364,10 +368,12 @@ fn remove_root(transaction: &Transaction<'_>, root: &str) -> Result<()> {
     Ok(())
 }
 
+const DELETE_EXACT_PATH_SQL: &str = "DELETE FROM files WHERE path = ?1";
+
 /// Deletes one file path through the `path UNIQUE` index. Ordinary file
 /// updates must not scan possible descendants in a large index.
-fn remove_exact_path(transaction: &Transaction<'_>, path: &str) -> Result<()> {
-    transaction.execute("DELETE FROM files WHERE path = ?1", [path])?;
+fn remove_exact_path(statement: &mut rusqlite::CachedStatement<'_>, path: &str) -> Result<()> {
+    statement.execute([path])?;
     Ok(())
 }
 
@@ -435,25 +441,10 @@ fn normalize_root_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn absolute_normalized(path: &Path) -> Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
     // Keep the spelling the user chose (including symlinked directories) so
     // stored paths stay portable and match watcher event prefixes. Physical
     // resolution is only used for overlap checks.
-    let mut cleaned = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                let _ = cleaned.pop();
-            }
-            other => cleaned.push(other.as_os_str()),
-        }
-    }
-    Ok(cleaned)
+    crate::absolute_normalized_path(path)
 }
 
 fn path_text(path: &Path) -> String {

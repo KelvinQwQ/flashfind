@@ -2,6 +2,55 @@
 
 All notable changes to FlashFind are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Added `--json` machine-readable output to `daemon status`, `roots`, and `trash` list commands while keeping existing text output unchanged.
+- Added TUI Search shortcuts: `Ctrl-U` clears the query (or rename buffer), `Ctrl-W` deletes the previous word on grapheme boundaries, and `Home`/`End` jump to the first/last loaded result and load more near the end.
+- Added clear TUI states for empty query help, searching, loading more, no matches, and operation progress; result titles now show position/loaded count (`200+` when more pages exist) and the active sort.
+
+### Security
+
+- TUI, CLI text output, and `daemon logs` now escape terminal control characters, ANSI escape sequences, and Unicode bidirectional controls from filenames, status/error messages, and log contents.
+- Compare IPC tokens without returning early on the first mismatched byte.
+- Reply with a typed protocol error to malformed IPC JSON instead of closing the connection silently.
+- Restrict terminal panic/error cleanup so the TUI always restores raw mode, bracketed paste, alternate screen, and cursor visibility.
+
+### Performance
+
+- Removed the daemon's 20 ms nonblocking accept polling loop; a blocking accept with a self-connect shutdown wakeup cuts per-request IPC latency.
+- Increased the bounded IPC worker pool from 2 to 4 and enabled `TCP_NODELAY` on client/server sockets so a long index command cannot starve concurrent searches.
+- Skip DDL and trigger setup when the SQLite `user_version` is already current, and skip rewriting `PRAGMA journal_mode=WAL` when the database is already in WAL mode.
+- Added a single-term top-k relevance path using partial selection instead of sorting the full candidate window, switched compound AND/OR evaluation from `BTreeMap` to `HashMap`, and added a deterministic FTS `rowid` tie-breaker.
+- Reuse cached prepared DELETE statements for batched file refreshes and avoid a database directory lookup for existing non-directory watcher events.
+- TUI redraws only on state/terminal changes and builds list rows only for the visible viewport instead of every loaded result on each frame.
+
+### Changed
+
+- File operations in the TUI (open, reveal, rename, delete, undo) run on a background worker with pending/busy feedback, so slow trash copies or IPC cannot freeze rendering or key handling.
+- `roots remove` is executed by the daemon writer over IPC when a compatible daemon is running, stopping the watch immediately instead of waiting for the 2-second reconciliation loop.
+- Rename now rejects identical source/destination paths and reports the destination on success; CLI/TUI feedback is command-appropriate (`flashfind trash restore` for CLI delete, `Ctrl-Z` hint for TUI delete).
+- TUI delete confirmation shows the target path, keeps operation feedback visible across the automatic refresh query, and sizes the dialog so the prompt is not clipped on 24-row terminals.
+- TUI rename mode shows the source path, cancels empty/unchanged input without sending a request, and supports `Ctrl-U`.
+- TUI status hints become responsive to terminal width; terminals smaller than 24×7 show a clear minimum-size message.
+- Highlighting now strips parentheses from literals and lowercases each value/literal character once per row instead of per comparison.
+- Daemon logs `--follow` handles transient missing files, rotation/truncation, and UTF-8 sequences split across reads without exiting or corrupting output.
+- CLI file-operation path arguments (`open`, `reveal`, `rename`, `delete`, `roots remove`) resolve relative to the CLI caller's cwd, matching `index` root handling.
+- CLI `search` prints `no matches` to stderr only when stdout is a terminal; human-readable CLI output escapes control characters (JSON remains exact).
+- Extended the IPC client timeout for `delete`/`undo` to 10 minutes so large cross-filesystem trash copies do not time out while the daemon is still working.
+- Empty `roots` list prints guidance to stderr while stdout stays empty for scripts; `--json` is rejected for non-list/restore/purge actions.
+- Startup daemon roots now include relative `--root` arguments resolved before root selection.
+
+### Fixed
+
+- First daemon start with the default home root or `--root` paths now scans and registers existing files instead of watching an empty index until the next filesystem event; `--root` roots persist across restarts.
+- Unavailable startup roots are tracked for the 60-second degraded fallback instead of being skipped forever when they reappear.
+- Relative CLI file operations could previously be resolved against the daemon's working directory rather than the caller's; all path operands are now absolutized before IPC.
+- Fixed TUI operation success hints being immediately overwritten by the refresh query.
+- Fixed TUI delete dialog clipping at 20-row/24-row terminal heights.
+- Bumped the IPC protocol to version 10 for the `RemoveRoot` request.
+
 ## [0.1.17] - 2026-12-27
 
 ### Security

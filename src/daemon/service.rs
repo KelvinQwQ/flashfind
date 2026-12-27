@@ -14,7 +14,7 @@ use flashfind::protocol::{
 use flashfind::trash::TrashBin;
 use flashfind::Index;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::cli::MAX_SEARCH_LIMIT;
@@ -88,8 +88,16 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
             }
             None => Response::error(ErrorKind::Internal, "index writer is unavailable"),
         },
+        Request::RemoveRoot { path } => match writer {
+            Some(writer) => match writer.remove_root(PathBuf::from(&path)) {
+                Ok(true) => Response::Ok(format!("removed {path}")),
+                Ok(false) => Response::Ok(format!("not a registered root: {path}")),
+                Err(error) => Response::error(ErrorKind::Io, error.to_string()),
+            },
+            None => Response::error(ErrorKind::Internal, "index writer is unavailable"),
+        },
         Request::Delete { path } => match trash.trash(Path::new(&path)) {
-            Ok(_) => Response::Ok("moved to trash (Ctrl-Z to undo)".into()),
+            Ok(_) => Response::Ok("moved to trash".into()),
             Err(error) => Response::error(ErrorKind::Io, error.to_string()),
         },
         Request::Undo => match trash.restore(None) {
@@ -99,7 +107,15 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
         Request::Rename { from, to } => {
             let from_path = Path::new(&from);
             let to_path = Path::new(&to);
-            if from_path != to_path && fs::symlink_metadata(to_path).is_ok() {
+            if from_path == to_path {
+                Response::error(
+                    ErrorKind::Io,
+                    format!(
+                        "source and destination are the same path: {}",
+                        from_path.display()
+                    ),
+                )
+            } else if fs::symlink_metadata(to_path).is_ok() {
                 // Refuse silent replacement of an existing entry (Unix rename
                 // would overwrite it atomically, destroying the destination).
                 Response::error(
@@ -110,7 +126,24 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
                 // shortcut: existence check is not atomic against a concurrent
                 // writer creating `to`; use renameat2(RENAME_NOREPLACE) if the
                 // daemon ever accepts untrusted concurrent renames.
-                operation(fs::rename(&from, &to), "renamed")
+                match fs::rename(from_path, to_path) {
+                    Ok(()) => Response::Ok(format!("renamed to {to}")),
+                    Err(error) => {
+                        let kind = if error.kind() == std::io::ErrorKind::NotFound {
+                            ErrorKind::NotFound
+                        } else {
+                            ErrorKind::Io
+                        };
+                        Response::error(
+                            kind,
+                            format!(
+                                "could not rename {} to {}: {error}",
+                                from_path.display(),
+                                to_path.display()
+                            ),
+                        )
+                    }
+                }
             }
         }
         Request::Open { path } => operation(open_path(Path::new(&path)), "opened"),
@@ -141,7 +174,13 @@ fn operation<E: std::fmt::Display>(result: std::result::Result<(), E>, success: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::{process_writer_commands, writer_channel};
     use flashfind::index::SortKey;
+    use notify::{Config, RecommendedWatcher, Watcher};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
 
     fn fixture(label: &str) -> std::path::PathBuf {
         let nonce = std::time::SystemTime::now()
@@ -239,7 +278,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(matches!(deleted.response, Response::Ok(_)));
+        match &deleted.response {
+            Response::Ok(message) => assert_eq!(message, "moved to trash"),
+            _ => panic!("expected delete to succeed"),
+        }
         assert!(!file.exists());
 
         let undone = execute(
@@ -280,9 +322,207 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(matches!(outcome.response, Response::Error(_)));
+        match &outcome.response {
+            Response::Error(error) => {
+                assert_eq!(error.kind, ErrorKind::Io);
+                assert!(error.message.contains("destination already exists"));
+            }
+            _ => panic!("expected rename conflict"),
+        }
         assert_eq!(fs::read_to_string(&destination).unwrap(), "keep me");
         assert!(source.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_rejects_same_source_and_destination() {
+        let dir = fixture("rename-same");
+        let index = Index::open(":memory:").unwrap();
+        let health = health();
+        let trash = TrashBin::open(dir.join("trash")).unwrap();
+        let file = dir.join("same.txt");
+        fs::write(&file, "keep").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let outcome = execute(
+            Request::Rename {
+                from: path.clone(),
+                to: path,
+            },
+            Context {
+                index: &index,
+                health: &health,
+                trash: &trash,
+                writer: None,
+            },
+        )
+        .unwrap();
+        match outcome.response {
+            Response::Error(error) => {
+                assert_eq!(error.kind, ErrorKind::Io);
+                assert!(error
+                    .message
+                    .contains("source and destination are the same path"));
+            }
+            _ => panic!("expected same-path error"),
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_reports_missing_source_as_not_found() {
+        let dir = fixture("rename-missing");
+        let index = Index::open(":memory:").unwrap();
+        let health = health();
+        let trash = TrashBin::open(dir.join("trash")).unwrap();
+        let source = dir.join("missing.txt");
+        let destination = dir.join("replacement.txt");
+        let outcome = execute(
+            Request::Rename {
+                from: source.to_string_lossy().into_owned(),
+                to: destination.to_string_lossy().into_owned(),
+            },
+            Context {
+                index: &index,
+                health: &health,
+                trash: &trash,
+                writer: None,
+            },
+        )
+        .unwrap();
+        match outcome.response {
+            Response::Error(error) => {
+                assert_eq!(error.kind, ErrorKind::NotFound);
+                assert!(error.message.contains(&source.display().to_string()));
+                assert!(error.message.contains(&destination.display().to_string()));
+            }
+            _ => panic!("expected not-found error"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_reports_the_destination_on_success() {
+        let dir = fixture("rename-success");
+        let index = Index::open(":memory:").unwrap();
+        let health = health();
+        let trash = TrashBin::open(dir.join("trash")).unwrap();
+        let source = dir.join("before.txt");
+        let destination = dir.join("after.txt");
+        fs::write(&source, "payload").unwrap();
+        let outcome = execute(
+            Request::Rename {
+                from: source.to_string_lossy().into_owned(),
+                to: destination.to_string_lossy().into_owned(),
+            },
+            Context {
+                index: &index,
+                health: &health,
+                trash: &trash,
+                writer: None,
+            },
+        )
+        .unwrap();
+        match outcome.response {
+            Response::Ok(message) => {
+                assert_eq!(message, format!("renamed to {}", destination.display()));
+            }
+            _ => panic!("expected rename success"),
+        }
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "payload");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remove_root_request_updates_writer_and_reports_unknown_roots() {
+        let dir = fixture("remove-root");
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let registered = dir.join("registered");
+        let unknown = dir.join("unknown");
+        fs::create_dir_all(&registered).unwrap();
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(registered.join("needle.txt"), "x").unwrap();
+        let mut writer_index = Index::open(data.join("index.sqlite3")).unwrap();
+        writer_index.index_root(&registered).unwrap();
+
+        let (handle, receiver) = writer_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let worker_root = registered.clone();
+        let worker = thread::spawn(move || {
+            let mut watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+            let mut roots = vec![worker_root.clone()];
+            let mut watched = HashSet::from([worker_root]);
+            let mut unwatched = HashSet::new();
+            while !stop_worker.load(Ordering::Acquire) {
+                process_writer_commands(
+                    &receiver,
+                    &mut writer_index,
+                    &mut watcher,
+                    &mut roots,
+                    &mut watched,
+                    &mut unwatched,
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            (writer_index, roots, watched, unwatched)
+        });
+
+        let index = Index::open(":memory:").unwrap();
+        let health = health();
+        let trash = TrashBin::open(dir.join("trash")).unwrap();
+
+        let removed = execute(
+            Request::RemoveRoot {
+                path: registered.to_string_lossy().into_owned(),
+            },
+            Context {
+                index: &index,
+                health: &health,
+                trash: &trash,
+                writer: Some(&handle),
+            },
+        )
+        .unwrap();
+        match removed.response {
+            Response::Ok(message) => {
+                assert_eq!(message, format!("removed {}", registered.display()));
+            }
+            _ => panic!("expected root removal"),
+        }
+
+        let missing = execute(
+            Request::RemoveRoot {
+                path: unknown.to_string_lossy().into_owned(),
+            },
+            Context {
+                index: &index,
+                health: &health,
+                trash: &trash,
+                writer: Some(&handle),
+            },
+        )
+        .unwrap();
+        match missing.response {
+            Response::Ok(message) => {
+                assert_eq!(
+                    message,
+                    format!("not a registered root: {}", unknown.display())
+                );
+            }
+            _ => panic!("expected not-registered response"),
+        }
+
+        drop(handle);
+        stop.store(true, Ordering::Release);
+        let (writer_index, roots, watched, unwatched) = worker.join().unwrap();
+        assert!(roots.is_empty());
+        assert!(watched.is_empty());
+        assert!(unwatched.is_empty());
+        assert!(writer_index.indexed_roots().unwrap().is_empty());
+        assert!(writer_index.search("needle", 10).unwrap().is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

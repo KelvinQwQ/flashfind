@@ -43,6 +43,33 @@ flashfind daemon restart
 
 Very large homes may exceed `fs.inotify.max_user_watches`. Increase the system limit according to your distribution's documented administration procedure, then restart FlashFind.
 
+## First search shows no results on a fresh start
+
+The first daemon start scans the default home directory (or `--root` paths) on
+its writer thread. Large roots can take a few seconds; wait for the scan to
+commit, then query again or check `flashfind roots` for the entry count. If the
+root was unavailable at startup, watcher status is `degraded` and the daemon
+retries every 60 seconds.
+
+## TUI shows `终端窗口过小（至少 24×7）`
+
+Resize the terminal to at least 24 columns by 7 rows. The TUI redraws on the
+next resize event without restarting or losing the query.
+
+## Filenames show `\u{1b}` or `\n` in output
+
+Paths containing terminal control characters, escape sequences, or Unicode
+bidirectional controls are displayed with visible escapes so a filename cannot
+inject terminal sequences or reorder the screen. The index and operations still
+use the exact path; use `--json` when you need the raw path for scripting.
+
+## JSON output flags
+
+`flashfind daemon status --json`, `flashfind roots --json`, and
+`flashfind trash --json` are supported for read-only list/status commands.
+Mutating subcommands (`roots remove`, `trash restore`, `trash purge`) reject
+`--json` and keep their human-readable output.
+
 ## Sensitive diagnostics
 
 Do not publish `ipc.token`, `daemon.addr`, `daemon.pid`, SQLite files, or unredacted logs containing private paths.

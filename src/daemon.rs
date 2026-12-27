@@ -9,11 +9,13 @@ pub(crate) use manage::{
 };
 
 use anyhow::{bail, Context, Result};
+use flashfind::index::IndexedRoot;
 use flashfind::protocol::{ErrorKind, Response, WatcherHealth, WireRequest};
 use flashfind::trash::TrashBin;
 use flashfind::{default_roots, Index, IndexedRootStats};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -39,6 +41,10 @@ pub(crate) enum WriterCommand {
         roots: Vec<PathBuf>,
         reply: mpsc::SyncSender<std::result::Result<Vec<IndexedRootStats>, String>>,
     },
+    RemoveRoot {
+        path: PathBuf,
+        reply: mpsc::SyncSender<std::result::Result<bool, String>>,
+    },
 }
 
 /// Cloneable handle used by IPC workers to reach the writer thread.
@@ -50,16 +56,24 @@ pub(crate) struct WriterHandle {
 
 impl WriterHandle {
     pub(crate) fn index_roots(&self, roots: Vec<PathBuf>) -> Result<Vec<IndexedRootStats>> {
+        self.round_trip(|reply| WriterCommand::Index { roots, reply })
+    }
+
+    pub(crate) fn remove_root(&self, path: PathBuf) -> Result<bool> {
+        self.round_trip(|reply| WriterCommand::RemoveRoot { path, reply })
+    }
+
+    fn round_trip<T>(
+        &self,
+        command: impl FnOnce(mpsc::SyncSender<std::result::Result<T, String>>) -> WriterCommand,
+    ) -> Result<T> {
         let _gate = self
             .index_gate
             .try_lock()
             .map_err(|_| anyhow::anyhow!("another index operation is already running"))?;
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
         self.sender
-            .send(WriterCommand::Index {
-                roots,
-                reply: reply_sender,
-            })
+            .send(command(reply_sender))
             .map_err(|_| anyhow::anyhow!("index writer is not running"))?;
         reply_receiver
             .recv()
@@ -134,6 +148,43 @@ fn publish_watch_health(
     }
 }
 
+fn roots_needing_initial_scan(roots: &[PathBuf], summaries: &[IndexedRoot]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter(|root| {
+            if !root.is_dir() {
+                return false;
+            }
+            match summaries.iter().find(|summary| summary.path == **root) {
+                Some(summary) => summary.entries == 0,
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn unwatch_unregistered_roots(
+    registered: &HashSet<PathBuf>,
+    watcher: &mut RecommendedWatcher,
+    roots: &mut Vec<PathBuf>,
+    watched: &mut HashSet<PathBuf>,
+    unwatched: &mut HashSet<PathBuf>,
+) {
+    let stale = roots
+        .iter()
+        .filter(|root| !registered.contains(*root))
+        .cloned()
+        .collect::<Vec<_>>();
+    for root in stale {
+        let _ = watcher.unwatch(&root);
+        roots.retain(|watched| watched != &root);
+        watched.remove(&root);
+        unwatched.remove(&root);
+        eprintln!("stopped watching removed root {}", root.display());
+    }
+}
+
 fn process_writer_commands(
     commands: &mpsc::Receiver<WriterCommand>,
     index: &mut Index,
@@ -187,6 +238,29 @@ fn process_writer_commands(
                 };
                 let _ = reply.send(outcome);
             }
+            WriterCommand::RemoveRoot { path, reply } => {
+                let removal = index.remove_root(&path).map_err(|error| {
+                    format!("could not remove root {}: {error:#}", path.display())
+                });
+                let reconciliation = index
+                    .root_summaries()
+                    .map_err(|error| format!("could not reconcile watched roots: {error:#}"));
+                let outcome = match reconciliation {
+                    Ok(summaries) => {
+                        let registered = summaries
+                            .iter()
+                            .map(|summary| summary.path.clone())
+                            .collect::<HashSet<_>>();
+                        unwatch_unregistered_roots(&registered, watcher, roots, watched, unwatched);
+                        removal
+                    }
+                    Err(error) => Err(match removal {
+                        Ok(_) => error,
+                        Err(removal_error) => removal_error,
+                    }),
+                };
+                let _ = reply.send(outcome);
+            }
         }
     }
     processed
@@ -195,6 +269,12 @@ fn process_writer_commands(
 /// The daemon owns writes and filesystem notifications. TUI clients only read
 /// through a separate SQLite connection managed by this local IPC server.
 pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()> {
+    // Resolve relative `--root` arguments before the daemon chooses its roots,
+    // so stored root spellings and watcher prefixes agree across processes.
+    let extra_roots = extra_roots
+        .iter()
+        .map(|root| flashfind::absolute_normalized_path(root))
+        .collect::<Result<Vec<_>>>()?;
     let _instance_lock = manage::acquire_daemon_lock()?;
     // The lock only protects builds that know about it. Refuse to start while
     // any older daemon is still listening for this data directory.
@@ -205,12 +285,13 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
     }
     let listener = TcpListener::bind(LOOPBACK_ADDRESS)
         .context("could not bind a local FlashFind IPC endpoint")?;
-    listener.set_nonblocking(true)?;
     let endpoint = listener.local_addr()?;
     let _pid_file = DaemonPidFile::create(endpoint)?;
     let token = ipc_token()?;
-    let read_index = Index::open_default()?;
-    let mut roots = read_index.indexed_roots()?;
+    let mut roots = {
+        let read_index = Index::open_default()?;
+        read_index.indexed_roots()?
+    };
     if roots.is_empty() {
         roots = if extra_roots.is_empty() {
             let mut roots = default_roots()?;
@@ -250,14 +331,14 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
     // and WAL still permits the index writer to run concurrently.
     let (client_sender, client_receiver) = mpsc::sync_channel::<TcpStream>(32);
     let client_receiver = Arc::new(Mutex::new(client_receiver));
-    let (shutdown_sender, shutdown_receiver) = mpsc::channel::<()>();
-    for _ in 0..2 {
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    for _ in 0..4 {
         let receiver = Arc::clone(&client_receiver);
         let token = server_token.clone();
         let health = Arc::clone(&watcher_health);
         let trash = Arc::clone(&trash);
         let writer = writer_handle.clone();
-        let shutdown_sender = shutdown_sender.clone();
+        let shutdown_requested = Arc::clone(&shutdown_requested);
         thread::spawn(move || {
             let index = match Index::open_default() {
                 Ok(index) => index,
@@ -273,7 +354,9 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
                 };
                 match handle_client(stream, &index, &token, &health, &trash, Some(&writer)) {
                     Ok(true) => {
-                        let _ = shutdown_sender.send(());
+                        shutdown_requested.store(true, Ordering::Release);
+                        // Wake the blocking accept loop so it observes the flag.
+                        let _ = TcpStream::connect_timeout(&endpoint, Duration::from_secs(1));
                         return;
                     }
                     Ok(false) => {}
@@ -287,22 +370,22 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
         std::process::id()
     );
     loop {
-        if shutdown_receiver.try_recv().is_ok() {
-            eprintln!("FlashFind daemon stopped");
-            return Ok(());
-        }
         match listener.accept() {
             Ok((stream, _)) => {
+                let _ = stream.set_nodelay(true);
+                if shutdown_requested.load(Ordering::Acquire) {
+                    break;
+                }
                 if client_sender.send(stream).is_err() {
                     bail!("FlashFind IPC workers stopped");
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
     }
+    eprintln!("FlashFind daemon stopped listening on {endpoint}");
+    Ok(())
 }
 
 pub(crate) fn index_writer(
@@ -335,6 +418,8 @@ pub(crate) fn index_writer(
     for root in &roots {
         if !root.is_dir() {
             eprintln!("skip unavailable root: {}", root.display());
+            unwatched.insert(root.clone());
+            health.lock().expect("watcher health lock poisoned").state = "initializing".into();
             continue;
         }
         {
@@ -365,25 +450,19 @@ pub(crate) fn index_writer(
 
     let mut last_fallback = Instant::now();
     let mut last_reconcile = Instant::now();
-    let empty_roots = index
-        .root_summaries()?
-        .into_iter()
-        .filter(|root| root.entries == 0)
-        .map(|root| root.path)
-        .collect::<Vec<_>>();
-    for root in empty_roots {
-        if root.is_dir() {
-            match index.index_root(&root) {
-                Ok(stats) => {
-                    eprintln!(
-                        "initially indexed {} ({} entries)",
-                        root.display(),
-                        stats.indexed
-                    );
-                    let _ = index.checkpoint();
-                }
-                Err(error) => eprintln!("could not index {}: {error:#}", root.display()),
+    let summaries = index.root_summaries()?;
+    let initial_roots = roots_needing_initial_scan(&roots, &summaries);
+    for root in initial_roots {
+        match index.index_root(&root) {
+            Ok(stats) => {
+                eprintln!(
+                    "initially indexed {} ({} entries)",
+                    root.display(),
+                    stats.indexed
+                );
+                let _ = index.checkpoint();
             }
+            Err(error) => eprintln!("could not index {}: {error:#}", root.display()),
         }
     }
     loop {
@@ -476,18 +555,13 @@ pub(crate) fn index_writer(
                 .iter()
                 .map(|summary| summary.path.clone())
                 .collect::<HashSet<_>>();
-            let stale = roots
-                .iter()
-                .filter(|root| !registered.contains(*root))
-                .cloned()
-                .collect::<Vec<_>>();
-            for root in stale {
-                let _ = watcher.unwatch(&root);
-                roots.retain(|watched| watched != &root);
-                watched.remove(&root);
-                unwatched.remove(&root);
-                eprintln!("stopped watching removed root {}", root.display());
-            }
+            unwatch_unregistered_roots(
+                &registered,
+                &mut watcher,
+                &mut roots,
+                &mut watched,
+                &mut unwatched,
+            );
             for summary in &summaries {
                 let root = summary.path.clone();
                 if roots.iter().any(|known| known == &root) || !root.is_dir() {
@@ -616,10 +690,18 @@ pub(crate) fn apply_events(
                 continue;
             };
             // A directory event can represent an entire subtree on some native
-            // watcher backends. `is_indexed_directory` covers a removed or
-            // renamed directory, which no longer answers true to `is_dir()`.
+            // watcher backends. Only consult the index when the path no longer
+            // exists, since a removed or renamed directory cannot be stat'ed
+            // as a directory anymore. Existing non-directory paths avoid a
+            // database round trip on every file event.
             let subtree = may_change_tree
-                && (path.is_dir() || index.is_indexed_directory(&path).unwrap_or(false));
+                && match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        index.is_indexed_directory(&path).unwrap_or(false)
+                    }
+                    Err(_) => false,
+                };
             if let Some((_, _, existing_subtree)) = updates
                 .iter_mut()
                 .find(|(known_path, _, _)| known_path == &path)
@@ -665,6 +747,20 @@ pub(crate) fn apply_events(
     true
 }
 
+/// Compares IPC tokens without returning early on the first mismatched byte.
+fn tokens_match(provided: &str, expected: &str) -> bool {
+    let provided = provided.as_bytes();
+    let expected = expected.as_bytes();
+    let max_len = provided.len().max(expected.len());
+    let mut difference = provided.len() ^ expected.len();
+    for index in 0..max_len {
+        let left = usize::from(provided.get(index).copied().unwrap_or(0));
+        let right = usize::from(expected.get(index).copied().unwrap_or(0));
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
 /// Returns true only for an authenticated shutdown request.
 pub(crate) fn handle_client(
     mut stream: TcpStream,
@@ -686,8 +782,17 @@ pub(crate) fn handle_client(
         )?;
         return Ok(false);
     }
-    let wire: WireRequest = serde_json::from_str(&line)?;
-    if wire.token != token {
+    let wire: WireRequest = match serde_json::from_str(&line) {
+        Ok(wire) => wire,
+        Err(_) => {
+            write_response(
+                &mut stream,
+                &Response::error(ErrorKind::Other, "malformed local request"),
+            )?;
+            return Ok(false);
+        }
+    };
+    if !tokens_match(&wire.token, token) {
         write_response(
             &mut stream,
             &Response::error(ErrorKind::Unauthorized, "unauthorized local request"),
@@ -951,5 +1056,140 @@ mod tests {
 
         drop(index);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writer_remove_root_unwatches_and_cleans_state() {
+        let base = watcher_test_root("writer-remove-root-test");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("kept.txt"), "x").unwrap();
+        let mut index = Index::open(base.join("index.sqlite3")).unwrap();
+        index.index_root(&root).unwrap();
+        assert!(index.indexed_roots().unwrap().contains(&root));
+
+        let (handle, receiver) = writer_channel();
+        let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
+        handle
+            .sender
+            .send(WriterCommand::RemoveRoot {
+                path: root.clone(),
+                reply: reply_sender,
+            })
+            .unwrap();
+        let mut watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        let mut roots = vec![root.clone()];
+        let mut watched = HashSet::from([root.clone()]);
+        let mut unwatched = HashSet::new();
+        assert!(process_writer_commands(
+            &receiver,
+            &mut index,
+            &mut watcher,
+            &mut roots,
+            &mut watched,
+            &mut unwatched
+        ));
+        assert!(reply_receiver.recv().unwrap().unwrap());
+        assert!(roots.is_empty());
+        assert!(watched.is_empty());
+        assert!(unwatched.is_empty());
+        assert!(index.indexed_roots().unwrap().is_empty());
+        assert!(index.search("kept", 10).unwrap().is_empty());
+
+        drop(index);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn concurrent_remove_root_requests_are_rejected_while_one_is_active() {
+        let (handle, _receiver) = writer_channel();
+        let _held = handle.index_gate.lock().unwrap();
+        let error = handle.remove_root(PathBuf::from("/tmp")).unwrap_err();
+        assert!(error.to_string().contains("already running"));
+    }
+
+    #[test]
+    fn malformed_request_gets_an_error_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(endpoint).unwrap();
+            stream.write_all(b"{not json\n").unwrap();
+            stream.flush().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            line
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let index = Index::open(":memory:").unwrap();
+        let health = Arc::new(Mutex::new(WatcherHealth::default()));
+        let trash_root = watcher_test_root("malformed-request-trash");
+        let trash = TrashBin::open(&trash_root).unwrap();
+        let token = "a".repeat(64);
+        let shutdown = handle_client(stream, &index, &token, &health, &trash, None).unwrap();
+        assert!(!shutdown);
+        let line = client.join().unwrap();
+        match serde_json::from_str::<Response>(&line).unwrap() {
+            Response::Error(error) => {
+                assert_eq!(error.kind, ErrorKind::Other);
+                assert_eq!(error.message, "malformed local request");
+            }
+            _ => panic!("expected an error response"),
+        }
+        let _ = std::fs::remove_dir_all(trash_root);
+    }
+
+    #[test]
+    fn initial_scan_selects_unregistered_and_empty_available_roots() {
+        let base = watcher_test_root("initial-scan-selection");
+        let unregistered = base.join("unregistered");
+        let empty = base.join("empty");
+        let populated = base.join("populated");
+        let missing = base.join("missing");
+        let file = base.join("file.txt");
+        for dir in [&unregistered, &empty, &populated] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&file, "x").unwrap();
+        let roots = vec![
+            unregistered.clone(),
+            empty.clone(),
+            populated.clone(),
+            missing,
+            file,
+        ];
+        let summaries = vec![
+            IndexedRoot {
+                path: empty.clone(),
+                entries: 0,
+            },
+            IndexedRoot {
+                path: populated,
+                entries: 3,
+            },
+        ];
+        assert_eq!(
+            roots_needing_initial_scan(&roots, &summaries),
+            vec![unregistered, empty]
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn token_comparison_checks_lengths_and_all_bytes() {
+        let token = "0123456789abcdef".repeat(4);
+        assert!(tokens_match(&token, &token));
+        let mut same_length = token.clone().into_bytes();
+        same_length[31] = b'0';
+        assert!(!tokens_match(
+            std::str::from_utf8(&same_length).unwrap(),
+            &token
+        ));
+        assert!(!tokens_match(&token[..63], &token));
+        assert!(!tokens_match(&format!("{token}0"), &token));
+        assert!(!tokens_match(&format!("{token}\0"), &token));
+        assert!(!tokens_match("", &token));
+        assert!(tokens_match("", ""));
     }
 }

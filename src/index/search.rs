@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use unicode_normalization::UnicodeNormalization;
 
@@ -85,7 +86,7 @@ impl Term {
                 "SELECT f.path, f.kind, f.size, f.modified, f.name_folded, f.name_folded
                  FROM file_grams g JOIN files f ON f.id = g.rowid
                  WHERE g.name_folded MATCH ?1
-                 ORDER BY rank
+                 ORDER BY rank, f.rowid
                  LIMIT ?2",
             )?;
             let rows =
@@ -147,14 +148,29 @@ impl Index {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let term = Term::new(query);
-        if term.is_empty() {
-            return Ok(Vec::new());
-        }
         // The requested page size drives candidate collection. This keeps the
         // 200-row TUI first page cheap while allowing a CLI/user to page much
         // further than 200 without silently losing indexed matches.
         let candidate_limit = limit.saturating_mul(6).clamp(256, 50_000) as i64;
+        self.search_scored_with_candidate_limit(query, limit, candidate_limit)
+    }
+
+    /// Scores candidates fetched with an explicit SQL window. Expression
+    /// queries fix the candidate window independently of the requested page,
+    /// so their pages are slices of one deterministic ranking.
+    fn search_scored_with_candidate_limit(
+        &self,
+        query: &str,
+        limit: usize,
+        candidate_limit: i64,
+    ) -> Result<Vec<(SearchResult, u8)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let term = Term::new(query);
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
         let candidates = term.candidates(&self.connection, candidate_limit)?;
         let mut matches = candidates
             .into_iter()
@@ -163,10 +179,13 @@ impl Index {
                 Some((candidate, score))
             })
             .collect::<Vec<_>>();
-        matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+        if matches.len() > limit {
+            matches.select_nth_unstable_by(limit, compare_scored);
+            matches.truncate(limit);
+        }
+        matches.sort_by(compare_scored);
         Ok(matches
             .into_iter()
-            .take(limit)
             .map(|(candidate, score)| (search_result(candidate), score))
             .collect())
     }
@@ -191,7 +210,30 @@ impl Index {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let take = limit.min(MAX_RESULT_WINDOW);
         let parsed = parse_expression(expression)?;
+        if let Expr::Term(term) = &parsed {
+            if sort == SortKey::Relevance {
+                let candidate_limit =
+                    MAX_CANDIDATE_WINDOW.saturating_mul(6).clamp(256, 50_000) as i64;
+                return Ok(self
+                    .search_scored_with_candidate_limit(term, take, candidate_limit)?
+                    .into_iter()
+                    .map(|(result, _)| result)
+                    .collect());
+            }
+            let mut results = self
+                .search_scored(term, MAX_CANDIDATE_WINDOW)?
+                .into_iter()
+                .map(|(result, score)| (result, u16::from(score)))
+                .collect::<Vec<_>>();
+            sort_results(&mut results, sort);
+            return Ok(results
+                .into_iter()
+                .take(take)
+                .map(|(result, _)| result)
+                .collect());
+        }
         let mut results = self
             .evaluate(&parsed, MAX_CANDIDATE_WINDOW)?
             .into_values()
@@ -199,7 +241,7 @@ impl Index {
         sort_results(&mut results, sort);
         Ok(results
             .into_iter()
-            .take(limit.min(MAX_RESULT_WINDOW))
+            .take(take)
             .map(|(result, _)| result)
             .collect())
     }
@@ -213,8 +255,7 @@ impl Index {
         &self,
         expression: &Expr,
         candidate_limit: usize,
-    ) -> Result<std::collections::BTreeMap<PathBuf, (SearchResult, u16)>> {
-        use std::collections::BTreeMap;
+    ) -> Result<HashMap<PathBuf, (SearchResult, u16)>> {
         Ok(match expression {
             Expr::Term(term) => self
                 .search_scored(term, candidate_limit)?
@@ -227,7 +268,7 @@ impl Index {
             Expr::And(children) => {
                 let mut children = children.iter();
                 let Some(first) = children.next() else {
-                    return Ok(BTreeMap::new());
+                    return Ok(HashMap::new());
                 };
                 let mut intersection = self.evaluate(first, candidate_limit)?;
                 for child in children {
@@ -247,7 +288,7 @@ impl Index {
                 intersection
             }
             Expr::Or(children) => {
-                let mut union = BTreeMap::new();
+                let mut union = HashMap::new();
                 for child in children {
                     for (path, value) in self.evaluate(child, candidate_limit)? {
                         union
@@ -331,6 +372,13 @@ impl Index {
             has_more,
         })
     }
+}
+
+fn compare_scored(left: &(Candidate, u8), right: &(Candidate, u8)) -> std::cmp::Ordering {
+    right
+        .1
+        .cmp(&left.1)
+        .then_with(|| left.0 .0.cmp(&right.0 .0))
 }
 
 fn search_result((path, kind, size, modified, _, _): Candidate) -> SearchResult {

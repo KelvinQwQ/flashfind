@@ -10,8 +10,9 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use flashfind::protocol::{Request, Response, IPC_PROTOCOL_VERSION};
 use flashfind::trash::TrashBin;
-use flashfind::{default_roots, Index, SortKey};
-use std::path::PathBuf;
+use flashfind::{default_roots, Index, IndexedRoot, SortKey};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 use cli::{
     Cli, Command, DaemonAction, MaintenanceAction, RootsAction, TrashAction, MAX_SEARCH_LIMIT,
@@ -20,8 +21,12 @@ use client::{daemon_is_listening, send_request};
 use daemon::{
     daemon_status, ensure_daemon, print_daemon_log, run_daemon, start_daemon, stop_daemon,
 };
-use format::{format_modified, kind_code, print_database_stats};
+use format::{format_modified, kind_code, print_database_stats, sanitize_terminal};
 use tui::run_tui;
+
+fn display_path(path: &Path) -> String {
+    sanitize_terminal(&path.to_string_lossy())
+}
 
 fn main() -> Result<()> {
     match Cli::parse().command.unwrap_or(Command::Tui) {
@@ -40,20 +45,20 @@ fn main() -> Result<()> {
             sort,
         } => run_search(query, limit, offset, json, sort.into()),
         Command::Open { path } => run_request(Request::Open {
-            path: path_text(path),
+            path: absolute_path_argument(&path)?,
         }),
         Command::Reveal { path } => run_request(Request::OpenParent {
-            path: path_text(path),
+            path: absolute_path_argument(&path)?,
         }),
         Command::Rename { from, to } => run_request(Request::Rename {
-            from: path_text(from),
-            to: path_text(to),
+            from: absolute_path_argument(&from)?,
+            to: absolute_path_argument(&to)?,
         }),
         Command::Delete { path } => run_request(Request::Delete {
-            path: path_text(path),
+            path: absolute_path_argument(&path)?,
         }),
-        Command::Roots { action } => run_roots(action),
-        Command::Trash { action } => run_trash(action),
+        Command::Roots { action, json } => run_roots(action, json),
+        Command::Trash { action, json } => run_trash(action, json),
         Command::Maintenance { action } => run_maintenance(action),
     }
 }
@@ -71,7 +76,7 @@ fn run_daemon_command(
             stop_daemon()?;
             start_daemon(&roots, true)
         }
-        DaemonAction::Status => daemon_status(),
+        DaemonAction::Status { json } => daemon_status(json),
         DaemonAction::Logs { lines, follow } => print_daemon_log(lines, follow),
     }
 }
@@ -102,7 +107,7 @@ fn run_index(roots: Vec<PathBuf>) -> Result<()> {
                 // directory, so resolve them in the caller's directory first.
                 let request_roots = roots
                     .iter()
-                    .map(|root| absolute_root_argument(root))
+                    .map(|root| absolute_path_argument(root))
                     .collect::<Result<Vec<_>>>()?;
                 let response = send_request(Request::Index {
                     roots: request_roots,
@@ -112,7 +117,7 @@ fn run_index(roots: Vec<PathBuf>) -> Result<()> {
                         for stat in stats {
                             println!(
                                 "{}: indexed {}, skipped {}",
-                                stat.path.display(),
+                                display_path(&stat.path),
                                 stat.indexed,
                                 stat.skipped
                             );
@@ -136,7 +141,7 @@ fn run_index(roots: Vec<PathBuf>) -> Result<()> {
         let stats = index.index_root(&root)?;
         println!(
             "{}: indexed {}, skipped {}",
-            root.display(),
+            display_path(&root),
             stats.indexed,
             stats.skipped
         );
@@ -149,6 +154,11 @@ fn run_search(query: String, limit: usize, offset: usize, json: bool, sort: Sort
     if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
         bail!("--limit must be between 1 and {MAX_SEARCH_LIMIT}");
     }
+    let no_match_label = if !json && std::io::stdout().is_terminal() {
+        Some(sanitize_terminal(&query))
+    } else {
+        None
+    };
     ensure_daemon()?;
     match send_request(Request::Search {
         query,
@@ -162,10 +172,21 @@ fn run_search(query: String, limit: usize, offset: usize, json: bool, sort: Sort
                 println!("{}", serde_json::to_string_pretty(&page)?);
                 return Ok(());
             }
-            for result in page.results {
-                println!("{}  {}", kind_code(&result.kind), result.path.display());
+            let has_more = page.has_more;
+            if page.results.is_empty() {
+                if let Some(label) = no_match_label {
+                    eprintln!("no matches for {label}");
+                }
+            } else {
+                for result in page.results {
+                    println!(
+                        "{}  {}",
+                        kind_code(&result.kind),
+                        sanitize_terminal(&result.path.to_string_lossy())
+                    );
+                }
             }
-            if page.has_more {
+            if has_more {
                 eprintln!(
                     "more results available; continue with --offset {}",
                     offset.saturating_add(limit)
@@ -178,28 +199,28 @@ fn run_search(query: String, limit: usize, offset: usize, json: bool, sort: Sort
     }
 }
 
-fn path_text(path: PathBuf) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-fn absolute_root_argument(root: &std::path::Path) -> Result<String> {
-    let absolute = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(root)
-    };
-    absolute.to_str().map(str::to_owned).ok_or_else(|| {
-        anyhow::anyhow!("index root path is not valid UTF-8: {}", absolute.display())
-    })
+/// Resolves a path operand against the caller's working directory, normalizing
+/// `.`/`..` lexically without requiring the target to exist.
+fn absolute_path_argument(path: &Path) -> Result<String> {
+    let cleaned = flashfind::absolute_normalized_path(path)?;
+    cleaned
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8: {}", cleaned.display()))
 }
 
 /// Runs one filesystem request through the daemon so CLI side effects share the
 /// exact semantics (trash, watcher refresh) of the TUI.
 fn run_request(request: Request) -> Result<()> {
+    let is_delete = matches!(&request, Request::Delete { .. });
     ensure_daemon()?;
     match send_request(request)? {
         Response::Ok(message) => {
-            println!("{message}");
+            if is_delete && message == "moved to trash" {
+                println!("moved to trash (restore with `flashfind trash restore`)");
+            } else {
+                println!("{}", sanitize_terminal(&message));
+            }
             Ok(())
         }
         Response::Error(error) => bail!("{}", error.message),
@@ -207,15 +228,50 @@ fn run_request(request: Request) -> Result<()> {
     }
 }
 
-fn run_roots(action: Option<RootsAction>) -> Result<()> {
+fn run_roots(action: Option<RootsAction>, json: bool) -> Result<()> {
     match action.unwrap_or(RootsAction::List) {
-        RootsAction::List => print_root_rows(&Index::open_default()?),
-        RootsAction::Remove { path } => {
-            let mut index = Index::open_default()?;
-            if index.remove_root(&path)? {
-                println!("removed {}", path.display());
+        RootsAction::List => {
+            let index = Index::open_default()?;
+            let roots = index.root_summaries()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&roots)?);
+            } else if roots.is_empty() {
+                eprintln!(
+                    "no roots registered; run `flashfind index` to index your home directory"
+                );
             } else {
-                println!("not a registered root: {}", path.display());
+                print_root_summaries(&roots);
+            }
+            Ok(())
+        }
+        RootsAction::Remove { path } => {
+            if json {
+                bail!("--json is only supported for roots list");
+            }
+            let resolved = absolute_path_argument(&path)?;
+            if daemon_is_listening() {
+                if let Ok(Response::Status {
+                    protocol, version, ..
+                }) = send_request(Request::Status)
+                {
+                    if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") {
+                        return match send_request(Request::RemoveRoot { path: resolved })? {
+                            Response::Ok(message) => {
+                                println!("{}", sanitize_terminal(&message));
+                                Ok(())
+                            }
+                            Response::Error(error) => bail!("{}", error.message),
+                            _ => bail!("unexpected service response"),
+                        };
+                    }
+                }
+            }
+            let resolved = PathBuf::from(resolved);
+            let mut index = Index::open_default()?;
+            if index.remove_root(&resolved)? {
+                println!("removed {}", display_path(&resolved));
+            } else {
+                println!("not a registered root: {}", display_path(&resolved));
             }
             Ok(())
         }
@@ -223,17 +279,33 @@ fn run_roots(action: Option<RootsAction>) -> Result<()> {
 }
 
 fn print_root_rows(index: &Index) -> Result<()> {
-    for root in index.root_summaries()? {
-        println!("{:>10}  {}", root.entries, root.path.display());
+    let roots = index.root_summaries()?;
+    if roots.is_empty() {
+        return Ok(());
     }
+    print_root_summaries(&roots);
     Ok(())
 }
 
-fn run_trash(action: Option<TrashAction>) -> Result<()> {
+fn print_root_summaries(roots: &[IndexedRoot]) {
+    for root in roots {
+        println!("{:>10}  {}", root.entries, display_path(&root.path));
+    }
+}
+
+fn run_trash(action: Option<TrashAction>, json: bool) -> Result<()> {
+    let action = action.unwrap_or(TrashAction::List);
+    if json && !matches!(action, TrashAction::List) {
+        bail!("--json is only supported for trash list");
+    }
     let bin = TrashBin::open_default()?;
-    match action.unwrap_or(TrashAction::List) {
+    match action {
         TrashAction::List => {
             let entries = bin.list()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
             if entries.is_empty() {
                 println!("trash is empty");
                 return Ok(());
@@ -243,7 +315,7 @@ fn run_trash(action: Option<TrashAction>) -> Result<()> {
                     "{}  {}  {}",
                     entry.id,
                     format_modified(Some(entry.trashed_at)),
-                    entry.original.display()
+                    display_path(&entry.original)
                 );
             }
             Ok(())
@@ -283,20 +355,39 @@ fn run_maintenance(action: MaintenanceAction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
-    fn index_arguments_are_absolutized_before_ipc() {
+    fn path_arguments_are_absolutized_before_ipc() {
+        let cwd = std::env::current_dir().unwrap();
         let relative = Path::new("some-relative-root");
-        let resolved = absolute_root_argument(relative).unwrap();
         assert_eq!(
-            PathBuf::from(&resolved),
-            std::env::current_dir().unwrap().join(relative)
+            PathBuf::from(absolute_path_argument(relative).unwrap()),
+            cwd.join(relative)
+        );
+        assert_eq!(
+            PathBuf::from(absolute_path_argument(Path::new("./some/../relative/target")).unwrap()),
+            cwd.join("relative/target")
         );
         let absolute = std::env::temp_dir();
         assert_eq!(
-            absolute_root_argument(&absolute).unwrap(),
+            absolute_path_argument(&absolute).unwrap(),
             absolute.to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn every_path_operand_is_absolutized_relative_to_caller() {
+        let cwd = std::env::current_dir().unwrap();
+        let operands = [
+            ("open-target", "open-target"),
+            ("reveal-target", "reveal-target"),
+            ("rename-from", "rename-from"),
+            ("rename-to", "rename-to"),
+            ("delete-target", "delete-target"),
+        ];
+        for (operand, expected) in operands {
+            let resolved = absolute_path_argument(Path::new(operand)).unwrap();
+            assert_eq!(PathBuf::from(resolved), cwd.join(expected));
+        }
     }
 }

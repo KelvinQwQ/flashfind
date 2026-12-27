@@ -57,3 +57,49 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
     format!("{value:.1} {}", UNITS[unit])
 }
+
+/// Whether a character can control terminal state or visually reorder text.
+/// Unicode bidi controls are not `is_control()` but can spoof displayed names.
+pub(crate) fn is_unsafe_display_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Replaces terminal control characters with visible escapes so filenames
+/// cannot inject escape sequences or forge lines in TUI/CLI output.
+pub(crate) fn sanitize_terminal(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        if is_unsafe_display_char(character) {
+            output.extend(character.escape_default());
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_escapes_controls_but_keeps_unicode() {
+        assert_eq!(
+            sanitize_terminal("报告\x1b[2J\n.txt"),
+            "报告\\u{1b}[2J\\n.txt"
+        );
+        assert_eq!(sanitize_terminal("plain 名字.txt"), "plain 名字.txt");
+        assert_eq!(
+            sanitize_terminal("safe\u{202E}txt.exe"),
+            "safe\\u{202e}txt.exe"
+        );
+    }
+}

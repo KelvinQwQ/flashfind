@@ -29,14 +29,20 @@ pub(crate) fn daemon_endpoint() -> Result<std::net::SocketAddr> {
 /// Sends one authenticated request and returns the response.
 pub(crate) fn send_request(request: Request) -> Result<Response> {
     let mut stream = TcpStream::connect_timeout(&daemon_endpoint()?, Duration::from_millis(250))?;
-    let timeout = if matches!(request, Request::Index { .. }) {
-        // Rebuilding a root can take minutes; the daemon writer replies when
-        // the transactional rebuild has finished.
-        Duration::from_secs(3600)
-    } else {
-        Duration::from_secs(15)
+    let _ = stream.set_nodelay(true);
+    let timeout = match &request {
+        Request::Index { .. } => {
+            // Rebuilding a root can take minutes; the daemon writer replies when
+            // the transactional rebuild has finished.
+            Duration::from_secs(3600)
+        }
+        // Moving a large directory across filesystems to/from the trash is a
+        // synchronous copy that can legitimately outlive the normal IPC limit.
+        Request::Delete { .. } | Request::Undo => Duration::from_secs(600),
+        _ => Duration::from_secs(15),
     };
     stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     serde_json::to_writer(
         &mut stream,
         &WireRequest {

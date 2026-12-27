@@ -62,11 +62,17 @@ pub(crate) enum Command {
     Roots {
         #[command(subcommand)]
         action: Option<RootsAction>,
+        /// Emit a JSON array of roots (list only), for scripts.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or restore paths removed through FlashFind.
     Trash {
         #[command(subcommand)]
         action: Option<TrashAction>,
+        /// Emit a JSON array of trashed entries (list only), for scripts.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or reduce local SQLite storage. Compact requires daemon stopped.
     Maintenance {
@@ -137,7 +143,11 @@ pub(crate) enum DaemonAction {
     /// Stop the managed daemon, then start a fresh background daemon.
     Restart,
     /// Show whether a compatible daemon is listening.
-    Status,
+    Status {
+        /// Emit a JSON status object, for scripts.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the last lines from the managed background daemon log.
     Logs {
         /// Number of lines to print.

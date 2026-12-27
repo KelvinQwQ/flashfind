@@ -66,9 +66,45 @@ pub fn default_roots() -> Result<Vec<PathBuf>> {
     Ok(vec![home.home_dir().to_path_buf()])
 }
 
+/// Resolves `path` against the current working directory and removes `.`/`..`
+/// segments lexically, without resolving symlinks or requiring the path to
+/// exist. Used so CLI and daemon processes agree on relative operands.
+pub fn absolute_normalized_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    Ok(cleaned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_normalized_path_cleans_dot_segments_lexically() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            absolute_normalized_path(Path::new("./a/../b/./c")).unwrap(),
+            cwd.join("b/c")
+        );
+        let absolute = std::env::temp_dir().join("flashfind-path-test/../target");
+        assert_eq!(
+            absolute_normalized_path(&absolute).unwrap(),
+            std::env::temp_dir().join("target")
+        );
+    }
 
     #[cfg(unix)]
     #[test]

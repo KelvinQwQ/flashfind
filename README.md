@@ -57,13 +57,13 @@ TUI / CLI ──数据目录私有回环 endpoint + 随机令牌──► flashf
                                   ignore 并行初始扫描
 ```
 
-- **后台守护进程**：后台独占索引写入及原生通知监听（Windows ReadDirectoryChangesW / macOS FSEvents / Linux inotify，由 `notify` 统一适配）。首次 TUI/CLI 查询会自动拉起它；首次运行默认索引用户主目录。每个数据目录有独立进程锁，重复启动的 daemon 会直接退出。
-- **TUI**：不扫描、不写数据库；只发送查询和文件操作请求。按键输入经 110ms 去抖，避免每个字符都发请求。
-- **存储与并发**：SQLite WAL + `synchronous=NORMAL`。监听写入不会阻塞 TUI 读取；根目录重建在单一事务内完成，读取方要么看到旧索引，要么看到完整新索引。daemon 运行时，`flashfind index` 也通过 IPC 交给唯一的 writer 线程执行。
-- **搜索**：条目名称先做 NFC 规范化及 Unicode 小写折叠，再由 SQLite FTS5 `trigram` 索引缩小候选集，Rust 精确校验并打分（完整名称 > 前缀 > 子串；多词累加）。`&` 运算使用候选集交集，`|` 使用并集。排序在固定候选窗口内计算，因此分页和 TUI 继续加载使用同一排序。
-- **安全与隔离**：应用数据目录以 `0700` 创建，endpoint、token、PID、日志和锁文件以 `0600` 原子创建；daemon 每次在 `127.0.0.1` 的随机端口监听，IPC 同时需要 256-bit 随机令牌，并限制单个请求不超过 64 KiB。不同 `XDG_DATA_HOME` 使用独立 endpoint、索引和 daemon。删除/重命名仍受当前用户原有的文件系统权限限制。
-- **监听健壮性**：普通文件事件采用单路径增量更新；目录创建、删除、改名仅替换受影响子树，避免重扫无关的大 root。SQLite 数据目录事件会被忽略；notify/inotify 报告事件溢出时才对 root 执行兜底重建。若 inotify 配额不足，状态显示 `degraded` 并每 60 秒重扫未监视的 root，而不是停止整个 daemon。
-- **路径限制**：协议与索引使用 UTF-8 路径；非 UTF-8 文件名会在扫描时计入 `skipped`，不会以 lossy 方式错误存储。
+- **后台守护进程**：后台独占索引写入及原生通知监听（Windows ReadDirectoryChangesW / macOS FSEvents / Linux inotify，由 `notify` 统一适配）。首次 TUI/CLI 查询会自动拉起它；首次运行默认索引用户主目录，`daemon --root` 指定的已有文件也会在启动时立即登记扫描。每个数据目录有独立进程锁，重复启动的 daemon 会直接退出。IPC 使用阻塞 accept 与 4 个有界 worker，不再靠轮询等待连接。
+- **TUI**：不扫描、不写数据库；只发送查询和文件操作请求。按键输入经 110ms 去抖，避免每个字符都发请求；界面只在状态变化时重绘，且只构造可见行的渲染项。打开、重命名、删除、撤销等文件操作在后台线程执行，不阻塞按键和渲染。
+- **存储与并发**：SQLite WAL + `synchronous=NORMAL`。监听写入不会阻塞 TUI 读取；根目录重建在单一事务内完成，读取方要么看到旧索引，要么看到完整新索引。批量文件事件复用预编译 DELETE/INSERT 语句；已是最新 schema/WAL 的数据库打开时跳过重复 DDL 与 journal_mode 写入。daemon 运行时，`flashfind index` 与 `roots remove` 也通过 IPC 交给唯一的 writer 线程执行。
+- **搜索**：条目名称先做 NFC 规范化及 Unicode 小写折叠，再由 SQLite FTS5 `trigram` 索引缩小候选集，Rust 精确校验并打分（完整名称 > 前缀 > 子串；多词累加）。`&` 运算使用候选集交集，`|` 使用并集。排序在固定候选窗口内计算，因此分页和 TUI 继续加载使用同一排序；单名词相关度查询只选取所需 top-k 而不对全部候选排序，复合表达式用哈希表求交/并，FTS 候选带确定性 rowid 次序。
+- **安全与隔离**：应用数据目录以 `0700` 创建，endpoint、token、PID、日志和锁文件以 `0600` 原子创建；daemon 每次在 `127.0.0.1` 的随机端口监听，IPC 同时需要 256-bit 随机令牌（常量时间比较），限制单个请求不超过 64 KiB，畸形 JSON 返回类型化错误而不中断服务。不同 `XDG_DATA_HOME` 使用独立 endpoint、索引和 daemon。TUI、CLI 文本输出与日志查看都会转义控制字符、ANSI 转义和 Unicode 双向控制符，恶意文件名无法注入终端序列。删除/重命名仍受当前用户原有的文件系统权限限制。
+- **监听健壮性**：普通文件事件采用单路径增量更新；目录创建、删除、改名仅替换受影响子树，避免重扫无关的大 root。SQLite 数据目录事件会被忽略；notify/inotify 报告事件溢出时才对 root 执行兜底重建。若 inotify 配额不足或 root 暂时不可用，状态显示 `degraded` 并每 60 秒重试监听/重扫未监视的 root，而不是停止整个 daemon。
+- **路径限制**：协议与索引使用 UTF-8 路径；非 UTF-8 文件名会在扫描时计入 `skipped`，不会以 lossy 方式错误存储。CLI 的相对路径参数（`index`、`open`、`reveal`、`rename`、`delete`、`roots remove`）一律按调用者当前目录解析后再交给 daemon。
 
 ## 构建
 
@@ -135,19 +135,21 @@ invoice | receipt      # OR
 
 | 按键 | 操作 |
 |---|---|
-| `↑` / `↓`、`PageUp` / `PageDown` | 选择结果 |
+| `↑` / `↓`、`PageUp` / `PageDown`、`Home` / `End` | 选择结果（`End` 靠近末尾时继续加载下一页） |
 | `Enter` | 用系统默认程序打开所选文件/目录 |
 | `Shift+Enter` | 用系统文件管理器打开所选条目的所在目录 |
-| `F2` | 重命名（预填文件名，也可输入完整路径） |
-| `Delete` | 移入回收站，随后需 `y` 或 `Enter` 确认 |
+| `F2` | 重命名（预填文件名，也可输入完整路径；空名称或未更改会直接取消） |
+| `Delete` | 移入回收站，确认框会显示待删除路径；需 `y` 或 `Enter` 确认，其他键取消 |
 | `Ctrl-Z` | 撤销最近一次删除（从回收站恢复） |
-| `Ctrl-S` | 切换排序：相关度 → 名称（按条目文件名）→ 大小 → 时间 |
+| `Ctrl-S` | 切换排序：相关度 → 名称（按条目文件名）→ 大小 → 时间；尽量保持当前选中项 |
 | `Backspace` / `Ctrl-H` | 删除一个完整 Unicode 字素（中文、emoji 也不会被截断） |
+| `Ctrl-W` | 删除前一个词（按字素边界） |
+| `Ctrl-U` | 清空搜索框（重命名模式下清空输入） |
 | `Esc` / `Ctrl-C` | 退出 TUI；后台服务继续运行 |
 
-搜索模式**没有 Vim 单键快捷键**：`j`、`k`、`q`、`h` 和所有其他普通可打印字符都只会输入搜索框，避免与中文、英文搜索内容冲突。终端启用 bracketed paste，粘贴的多行内容会安全地转换为空格。搜索结果会以黄色加粗下划线标出当前查询的普通文本片段。
+搜索模式**没有 Vim 单键快捷键**：`j`、`k`、`q`、`h` 和所有其他普通可打印字符都只会输入搜索框，避免与中文、英文搜索内容冲突。终端启用 bracketed paste，粘贴的多行内容会安全地转换为空格，控制字符也会替换为空格。界面会区分空查询提示、搜索中、无匹配结果和已加载结果，并在标题栏显示当前选中位置/已加载数量（`200+` 表示还有下一页）与排序方式；状态栏在窄终端自动隐藏快捷键提示，窗口小于 `24×7` 时显示“终端窗口过小”而不是错乱布局。搜索结果会以黄色加粗下划线标出当前查询的普通文本片段（包括括号表达式中的词）。
 
-结果列表采用 `D/F | 完整路径 | 大小 | 修改时间` 的响应式列布局：`D` 为目录，`F` 为其他文件条目；完整路径可直接用于定位，大小自动使用 `B/KiB/MiB/GiB/TiB`，修改时间为本地时区的 `YYYY-MM-DD hh:mm:ss`。字段间使用两字符空隙。终端变窄时先隐藏修改时间，再隐藏大小；完整路径始终保留，并在必要时以中间 `…` 省略、保留路径前缀和文件名/扩展名。
+结果列表采用 `D/F | 完整路径 | 大小 | 修改时间` 的响应式列布局：`D` 为目录，`F` 为其他文件条目；完整路径可直接用于定位，大小自动使用 `B/KiB/MiB/GiB/TiB`，修改时间为本地时区的 `YYYY-MM-DD hh:mm:ss`。字段间使用两字符空隙。终端变窄时先隐藏修改时间，再隐藏大小；完整路径始终保留，并在必要时以中间 `…` 省略、保留路径前缀和文件名/扩展名。路径中的控制字符和双向文本控制符会显示为可见转义（如 `\u{1b}`）。
 
 ## 后台服务与根目录
 
@@ -163,6 +165,7 @@ flashfind daemon --verbose run
 flashfind daemon start
 flashfind daemon start --wait
 flashfind daemon status
+flashfind daemon status --json
 flashfind daemon logs --lines 100
 flashfind daemon restart
 flashfind daemon stop
@@ -178,24 +181,27 @@ flashfind search report --limit 10000
 flashfind search report --limit 1000 --offset 1000
 flashfind search report --json          # 结构化输出，便于脚本消费
 flashfind search report --sort size     # 排序：relevance|name（文件名）|size|modified
+# 在终端中无匹配时向 stderr 提示；管道/脚本输出保持为空
 
 # 通过服务执行文件操作（与 TUI 语义一致；delete 可恢复）
 flashfind open ~/Documents/report.pdf
 flashfind reveal ~/Documents/report.pdf   # 在文件管理器中定位
 flashfind rename ~/a.txt ~/b.txt
-flashfind delete ~/a.txt
+flashfind delete ~/a.txt                  # 提示可用 flashfind trash restore 恢复
 
 # 查看/移除持久化根目录及每个 root 的实际条目数
 flashfind roots
-flashfind roots remove ~/Projects          # daemon 约 2 秒内停止监听该 root
+flashfind roots --json
+flashfind roots remove ~/Projects          # 通过 daemon writer 立即停止监听并删除索引条目
 
 # 回收站：delete 移入这里，默认可恢复
 flashfind trash list
+flashfind trash --json
 flashfind trash restore [id]
 flashfind trash purge
 ```
 
-TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。daemon 运行时，`flashfind index` 通过 IPC 在唯一的 writer 线程中重建 root（新 root 会先建立监听再扫描，避免监听空窗；同一时刻只接受一个索引请求，重复请求会报错返回）；`flashfind roots remove <目录>` 后同样在约 2 秒内停止监听。`rename` 会拒绝覆盖已存在的目标路径，避免静默丢失目标文件。若希望登录时服务已就绪，可由系统登录项启动：
+TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看（`--follow` 能跨日志轮转/重启继续读取，并安全转义控制字符）；`status` 会显示运行状态、PID、协议、版本及日志位置，`daemon status --json`、`roots --json`、`trash --json` 提供稳定的机器可读输出。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。daemon 运行时，`flashfind index` 通过 IPC 在唯一的 writer 线程中重建 root（新 root 会先建立监听再扫描，避免监听空窗；同一时刻只接受一个索引请求，重复请求会报错返回）；`flashfind roots remove <目录>` 也经同一 writer 立即停止监听并删除条目。`rename` 会拒绝覆盖已存在的目标路径，避免静默丢失目标文件；CLI 的相对路径按调用者当前目录解析。若希望登录时服务已就绪，可由系统登录项启动：
 
 - **Linux systemd user unit**：`ExecStart=/绝对路径/flashfind daemon run`，执行 `systemctl --user enable --now flashfind`。
 - **macOS LaunchAgent**：启动命令为 `/绝对路径/flashfind daemon run`。

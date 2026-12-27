@@ -867,3 +867,228 @@ fn sorts_results_by_name_and_size() {
     assert_eq!(by_size, [30, 20, 10]);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn pure_term_top_k_matches_full_relevance_window() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-top-k-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(root.join("berry-dir")).unwrap();
+    for name in [
+        "berry",
+        "berry-alpha.txt",
+        "berry-beta.txt",
+        "blueberry.txt",
+        "raspberry.txt",
+        "strawberry.txt",
+        "winterberry.txt",
+    ] {
+        fs::write(root.join(name), "x").unwrap();
+    }
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+
+    let mut expected = vec![
+        (3_u8, root.join("berry")),
+        (2, root.join("berry-alpha.txt")),
+        (2, root.join("berry-beta.txt")),
+        (2, root.join("berry-dir")),
+        (1, root.join("blueberry.txt")),
+        (1, root.join("raspberry.txt")),
+        (1, root.join("strawberry.txt")),
+        (1, root.join("winterberry.txt")),
+    ];
+    expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let expected_paths = expected
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+
+    let full = index
+        .search_expression_sorted("berry", 100, SortKey::Relevance)
+        .unwrap()
+        .into_iter()
+        .map(|result| result.path)
+        .collect::<Vec<_>>();
+    assert_eq!(full.as_slice(), expected_paths.as_slice());
+
+    for limit in [1, 2, 3, 5, expected_paths.len(), 100] {
+        let limited = index
+            .search_expression_sorted("berry", limit, SortKey::Relevance)
+            .unwrap()
+            .into_iter()
+            .map(|result| result.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            limited.as_slice(),
+            &expected_paths[..limit.min(expected_paths.len())],
+            "limit={limit}"
+        );
+    }
+    let direct = index
+        .search("berry", 5)
+        .unwrap()
+        .into_iter()
+        .map(|result| result.path)
+        .collect::<Vec<_>>();
+    assert_eq!(direct.as_slice(), &expected_paths[..5]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn single_term_sorts_and_pages_consistently() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-single-sort-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let base = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let files = [
+        ("sortkey-alpha.txt", 10_u8, 40_u64),
+        ("sortkey-beta.txt", 30, 40),
+        ("sortkey-gamma.txt", 20, 30),
+        ("sortkey-delta.txt", 30, 20),
+        ("sortkey-epsilon.txt", 5, 10),
+    ];
+    for &(name, size, modified_offset) in &files {
+        let path = root.join(name);
+        fs::write(&path, vec![0_u8; usize::from(size)]).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(base + std::time::Duration::from_secs(modified_offset))
+            .unwrap();
+    }
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+
+    let expected =
+        |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|name| root.join(name)).collect() };
+    let name_order = expected(&[
+        "sortkey-alpha.txt",
+        "sortkey-beta.txt",
+        "sortkey-delta.txt",
+        "sortkey-epsilon.txt",
+        "sortkey-gamma.txt",
+    ]);
+    let size_order = expected(&[
+        "sortkey-beta.txt",
+        "sortkey-delta.txt",
+        "sortkey-gamma.txt",
+        "sortkey-alpha.txt",
+        "sortkey-epsilon.txt",
+    ]);
+    let modified_order = expected(&[
+        "sortkey-alpha.txt",
+        "sortkey-beta.txt",
+        "sortkey-gamma.txt",
+        "sortkey-delta.txt",
+        "sortkey-epsilon.txt",
+    ]);
+
+    for (sort, expected_paths) in [
+        (SortKey::Name, &name_order),
+        (SortKey::Size, &size_order),
+        (SortKey::Modified, &modified_order),
+    ] {
+        let sorted = index
+            .search_expression_sorted("sortkey", 100, sort)
+            .unwrap()
+            .into_iter()
+            .map(|result| result.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sorted.as_slice(),
+            expected_paths.as_slice(),
+            "sort={sort:?}"
+        );
+
+        let limited = index
+            .search_expression_sorted("sortkey", 3, sort)
+            .unwrap()
+            .into_iter()
+            .map(|result| result.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            limited.as_slice(),
+            &expected_paths[..3],
+            "limited sort={sort:?}"
+        );
+
+        let mut paged = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = index
+                .search_expression_page("sortkey", offset, 2, sort)
+                .unwrap();
+            let has_more = page.has_more;
+            let count = page.results.len();
+            paged.extend(page.results.into_iter().map(|result| result.path));
+            if !has_more || count == 0 {
+                break;
+            }
+            offset += count;
+        }
+        assert_eq!(
+            paged.as_slice(),
+            expected_paths.as_slice(),
+            "paged sort={sort:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn refresh_paths_updates_and_removes_multiple_entries() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-refresh-paths-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let keep_a = root.join("refreshterm-keep-a.txt");
+    let keep_b = root.join("refreshterm-keep-b.txt");
+    let gone_a = root.join("refreshterm-gone-a.txt");
+    let gone_b = root.join("refreshterm-gone-b.txt");
+    for path in [&keep_a, &keep_b, &gone_a, &gone_b] {
+        fs::write(path, "x").unwrap();
+    }
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    assert_eq!(index.search("refreshterm", 10).unwrap().len(), 4);
+
+    fs::write(&keep_a, "updated").unwrap();
+    fs::write(&keep_b, "updated-again").unwrap();
+    fs::remove_file(&gone_a).unwrap();
+    fs::remove_file(&gone_b).unwrap();
+    index
+        .refresh_paths(
+            vec![
+                keep_a.clone(),
+                keep_b.clone(),
+                gone_a.clone(),
+                gone_b.clone(),
+            ],
+            &root,
+        )
+        .unwrap();
+
+    let mut results = index.search("refreshterm", 10).unwrap();
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+    let summary = results
+        .into_iter()
+        .map(|result| (result.path, result.size))
+        .collect::<Vec<_>>();
+    assert_eq!(summary, vec![(keep_a, 7), (keep_b, 13)]);
+    let _ = fs::remove_dir_all(root);
+}
