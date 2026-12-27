@@ -6,14 +6,14 @@
 
 ## 终端演示
 
-下面的录像由仓库脚本在独立的 `/tmp/flashfind-demo` 测试目录中自动生成。录像不会读取或展示本机 home、项目目录或用户文件；每次录制使用独立 `XDG_DATA_HOME`，结束后会停止临时 daemon 并删除 fixture。
+下面的演示由仓库脚本在独立的 `/tmp/flashfind-demo` 测试目录中自动生成，并渲染为像素级动画 GIF（不依赖 GitHub 的字体回退，等宽对齐在所有平台保持一致）。演示不会读取或展示本机 home、项目目录或用户文件；每次录制使用独立 `XDG_DATA_HOME`，结束后会停止临时 daemon 并删除 fixture。
 
 ### Unicode 与组合查询
 
 <details open>
 <summary>打开真实 TUI，自动输入中文查询并即时显示高亮结果</summary>
 
-![FlashFind search demo](docs/assets/search-demo.svg)
+![FlashFind search demo](docs/assets/search-demo.gif)
 
 原始录像：[`docs/demos/search.cast`](docs/demos/search.cast)
 </details>
@@ -23,7 +23,7 @@
 <details>
 <summary>查看 daemon 健康状态、监听 root、overflow 与 queue-rescan 指标</summary>
 
-![FlashFind daemon status demo](docs/assets/daemon-status.svg)
+![FlashFind daemon status demo](docs/assets/daemon-status.gif)
 
 原始录像：[`docs/demos/daemon-status.cast`](docs/demos/daemon-status.cast)
 </details>
@@ -33,7 +33,7 @@
 <details>
 <summary>文件 create、rename、delete 后搜索结果自动同步</summary>
 
-![FlashFind live indexing demo](docs/assets/live-indexing.svg)
+![FlashFind live indexing demo](docs/assets/live-indexing.gif)
 
 原始录像：[`docs/demos/live-indexing.cast`](docs/demos/live-indexing.cast)
 </details>
@@ -231,19 +231,19 @@ cargo clippy --all-targets -- -D warnings
 
 ## 重新生成终端演示
 
-演示录像的原始 asciinema 文件和 README 使用的 SVG 预览均纳入版本控制：
+演示录像的原始 asciinema 文件和 README 使用的动画 GIF 预览均纳入版本控制：
 
 ```text
 docs/demos/*.cast
-docs/assets/*.svg
+docs/assets/*.gif
 ```
 
-生成脚本只会创建并删除 `/tmp/flashfind-demo` 下的 fixture；它不会索引 `$HOME`，也不会连接或停止正常用户数据目录中的 daemon。先构建 release binary，并在同一个隔离 Python 环境中提供 `asciinema` 与 `pyte`：
+生成脚本只会创建并删除 `/tmp/flashfind-demo` 下的 fixture；它不会索引 `$HOME`，也不会连接或停止正常用户数据目录中的 daemon。先构建 release binary，并在同一个隔离 Python 环境中提供 `asciinema`、`pyte` 与 `Pillow`；GIF 渲染会自动查找支持 CJK 的等宽字体（Maple Mono NF CN / Noto Sans Mono CJK SC），也可用 `--font`、`--bold-font` 指定：
 
 ```bash
 cargo build --release
-/path/to/python -m pip install asciinema pyte
+/path/to/python -m pip install asciinema pyte pillow
 /path/to/python scripts/record_demos.py --asciinema /path/to/asciinema
 ```
 
-脚本会重新录制 Unicode/组合查询、daemon 状态和 create/rename/delete 实时索引三段演示，并覆盖对应的 `.cast`、`.svg` 文件。
+脚本会重新录制 Unicode/组合查询、daemon 状态和 create/rename/delete 实时索引三段演示，并覆盖对应的 `.cast`、`.gif` 文件。

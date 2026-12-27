@@ -35,6 +35,7 @@ All notable changes to FlashFind are documented in this file.
 - Raised the client IPC read timeout to 15 seconds (index commands may wait up to one hour) to accommodate slower searches and large rebuilds.
 - Bumped the IPC protocol to version 9 for the `Index` request/`Indexed` response.
 - Updated documentation for 110 ms TUI debounce, ranking, sorting window, watcher degradation, and privacy behavior.
+- README terminal demos now render full casts as pixel-stable animated GIFs with a CJK-capable monospace font instead of SVG text snapshots, keeping alignment identical on GitHub.
 
 ## [0.1.16] - 2026-09-06
 
