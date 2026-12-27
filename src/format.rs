@@ -4,10 +4,10 @@ use chrono::{Local, TimeZone};
 use flashfind::{DatabaseStats, Kind, SearchResult};
 
 pub(crate) fn kind_code(kind: &Kind) -> char {
-    if matches!(kind, Kind::Directory) {
-        'D'
-    } else {
-        'F'
+    match kind {
+        Kind::Directory => 'D',
+        Kind::Symlink => 'L',
+        Kind::File | Kind::Other => 'F',
     }
 }
 
@@ -89,6 +89,14 @@ pub(crate) fn sanitize_terminal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_codes_distinguish_directories_symlinks_and_files() {
+        assert_eq!(kind_code(&Kind::Directory), 'D');
+        assert_eq!(kind_code(&Kind::Symlink), 'L');
+        assert_eq!(kind_code(&Kind::File), 'F');
+        assert_eq!(kind_code(&Kind::Other), 'F');
+    }
 
     #[test]
     fn sanitize_terminal_escapes_controls_but_keeps_unicode() {

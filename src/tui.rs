@@ -36,6 +36,20 @@ enum Mode {
     Search,
     Rename,
     ConfirmDelete,
+    Help,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+struct StickyStatus {
+    message: String,
+    kind: StatusKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +92,7 @@ struct App {
     loading_more: bool,
     searching: bool,
     status: String,
+    status_kind: StatusKind,
     mode: Mode,
     rename: String,
     rename_from: Option<String>,
@@ -86,9 +101,10 @@ struct App {
     sort: SortKey,
     generation: u64,
     changed_at: Instant,
+    activity_started: Instant,
     pending_selection: Option<PathBuf>,
     /// Operation feedback kept visible across the automatic refresh query.
-    sticky_status: Option<String>,
+    sticky_status: Option<StickyStatus>,
     pending_op: Option<OperationKind>,
     query_sender: mpsc::Sender<QueryRequest>,
     query_receiver: mpsc::Receiver<QueryResponse>,
@@ -108,6 +124,7 @@ impl App {
             loading_more: false,
             searching: false,
             status: EMPTY_QUERY_HINT.into(),
+            status_kind: StatusKind::Info,
             mode: Mode::Search,
             rename: String::new(),
             rename_from: None,
@@ -116,6 +133,7 @@ impl App {
             sort: SortKey::Relevance,
             generation: 0,
             changed_at: Instant::now(),
+            activity_started: Instant::now(),
             pending_selection: None,
             sticky_status: None,
             pending_op: None,
@@ -141,9 +159,23 @@ impl App {
     /// Keeps a pending file-operation status visible unless the caller is
     /// explicitly reporting feedback about that operation.
     fn set_status(&mut self, status: impl Into<String>) {
+        self.set_status_with(StatusKind::Info, status);
+    }
+
+    fn set_status_with(&mut self, kind: StatusKind, status: impl Into<String>) {
         if self.pending_op.is_none() {
             self.status = status.into();
+            self.status_kind = kind;
         }
+    }
+
+    fn force_status(&mut self, kind: StatusKind, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_kind = kind;
+    }
+
+    fn animating(&self) -> bool {
+        self.searching || self.loading_more || self.pending_op.is_some()
     }
 
     /// Marks the query as edited. Selection resets immediately, while old
@@ -151,6 +183,7 @@ impl App {
     fn query_edited(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.changed_at = Instant::now();
+        self.activity_started = Instant::now();
         self.selected = 0;
         self.pending_selection = None;
         self.sticky_status = None;
@@ -210,6 +243,7 @@ impl App {
         };
         self.pending_selection = self.selected_path_buf();
         self.sticky_status = None;
+        self.activity_started = Instant::now();
         self.set_status(format!("排序：{}", sort_label(self.sort)));
         if self.query.trim().is_empty() {
             return;
@@ -228,6 +262,7 @@ impl App {
         }
         self.loading_more = true;
         self.sticky_status = None;
+        self.activity_started = Instant::now();
         self.set_status("正在加载更多…");
         if self
             .query_sender
@@ -240,7 +275,7 @@ impl App {
             .is_err()
         {
             self.loading_more = false;
-            self.set_status("搜索线程不可用");
+            self.set_status_with(StatusKind::Error, "搜索线程不可用");
         }
     }
 
@@ -248,7 +283,10 @@ impl App {
         let Some(kind) = self.pending_op else {
             return false;
         };
-        self.status = format!("{}，请稍候…", pending_status(kind));
+        self.force_status(
+            StatusKind::Warning,
+            format!("{}，请稍候…", pending_status(kind)),
+        );
         true
     }
 
@@ -263,7 +301,7 @@ impl App {
             return false;
         }
         if self.selected_path().is_none() {
-            self.set_status("没有可操作的结果");
+            self.set_status_with(StatusKind::Warning, "没有可操作的结果");
             return false;
         }
         true
@@ -271,19 +309,23 @@ impl App {
 
     fn start_operation(&mut self, kind: OperationKind, request: Request) -> bool {
         if let Some(pending) = self.pending_op {
-            self.status = format!("{}，请稍候…", pending_status(pending));
+            self.force_status(
+                StatusKind::Warning,
+                format!("{}，请稍候…", pending_status(pending)),
+            );
             return false;
         }
         self.pending_op = Some(kind);
         self.sticky_status = None;
-        self.status = pending_status(kind).into();
+        self.activity_started = Instant::now();
+        self.force_status(StatusKind::Info, pending_status(kind));
         if self
             .op_sender
             .send(OperationRequest { kind, request })
             .is_err()
         {
             self.pending_op = None;
-            self.status = "操作线程不可用".into();
+            self.force_status(StatusKind::Error, "操作线程不可用");
             return false;
         }
         true
@@ -302,6 +344,7 @@ impl App {
         self.loading_more = false;
         self.pending_selection = None;
         self.searching = true;
+        self.activity_started = Instant::now();
     }
 
     /// Polling never waits for IPC. A slow database, a cold filesystem cache,
@@ -327,10 +370,12 @@ impl App {
                                 self.results.iter().position(|result| result.path == path)
                             })
                             .unwrap_or(0);
-                        let status = self.sticky_status.take().unwrap_or_else(|| {
-                            result_status(&self.results, self.has_more, self.sort)
-                        });
-                        self.set_status(status);
+                        if let Some(sticky) = self.sticky_status.take() {
+                            self.set_status_with(sticky.kind, sticky.message);
+                        } else {
+                            let status = result_status(&self.results, self.has_more, self.sort);
+                            self.set_status(status);
+                        }
                     }
                     Err(error) => {
                         self.results.clear();
@@ -338,7 +383,7 @@ impl App {
                         self.has_more = false;
                         self.pending_selection = None;
                         self.sticky_status = None;
-                        self.set_status(error);
+                        self.set_status_with(StatusKind::Error, error);
                     }
                 }
             } else {
@@ -352,7 +397,7 @@ impl App {
                     }
                     Err(error) => {
                         // A failed next page leaves the already loaded page intact.
-                        self.set_status(error);
+                        self.set_status_with(StatusKind::Error, error);
                     }
                 }
             }
@@ -362,27 +407,31 @@ impl App {
             self.pending_op = None;
             match response.result {
                 Ok(Response::Ok(message)) => {
-                    self.status = if response.kind == OperationKind::Delete
+                    let message = if response.kind == OperationKind::Delete
                         && !message.contains("Ctrl-Z 可撤销")
                     {
                         format!("{message}（Ctrl-Z 可撤销）")
                     } else {
                         message
                     };
-                    self.sticky_status = Some(self.status.clone());
+                    self.force_status(StatusKind::Success, message);
+                    self.sticky_status = Some(StickyStatus {
+                        message: self.status.clone(),
+                        kind: StatusKind::Success,
+                    });
                     self.schedule_refresh_after_operation();
                 }
                 Ok(Response::Error(error)) => {
                     self.sticky_status = None;
-                    self.status = error.message;
+                    self.force_status(StatusKind::Error, error.message);
                 }
                 Ok(_) => {
                     self.sticky_status = None;
-                    self.status = "服务响应异常".into();
+                    self.force_status(StatusKind::Error, "服务响应异常");
                 }
                 Err(error) => {
                     self.sticky_status = None;
-                    self.status = error;
+                    self.force_status(StatusKind::Error, error);
                 }
             }
         }
@@ -405,7 +454,7 @@ impl App {
                 && self.sticky_status.is_none()
                 && self.status != SEARCHING_STATUS
             {
-                self.status = SEARCHING_STATUS.into();
+                self.force_status(StatusKind::Info, SEARCHING_STATUS);
                 changed = true;
             }
             if self
@@ -419,7 +468,7 @@ impl App {
                 .is_err()
             {
                 self.searching = false;
-                self.set_status("搜索线程不可用");
+                self.set_status_with(StatusKind::Error, "搜索线程不可用");
                 changed = true;
             }
         }
@@ -446,6 +495,13 @@ fn sort_label(sort: SortKey) -> &'static str {
         SortKey::Name => "名称",
         SortKey::Size => "大小",
         SortKey::Modified => "时间",
+    }
+}
+
+fn sort_arrow(sort: SortKey) -> &'static str {
+    match sort {
+        SortKey::Relevance | SortKey::Size | SortKey::Modified => "↓",
+        SortKey::Name => "↑",
     }
 }
 
@@ -600,8 +656,11 @@ pub(crate) fn tui_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) ->
     loop {
         let changed = app.refresh();
         let mut redraw = changed;
+        let animating = app.animating();
         let poll_timeout = if changed {
             Duration::ZERO
+        } else if animating {
+            Duration::from_millis(70)
         } else {
             Duration::from_millis(35)
         };
@@ -620,6 +679,10 @@ pub(crate) fn tui_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) ->
                 TerminalEvent::Key(_) => {}
                 _ => redraw = true,
             }
+        } else if animating {
+            // Keep the spinner alive only while a query or file operation is
+            // actually in flight; idle terminals stay redraw-free.
+            redraw = true;
         }
         if redraw {
             terminal.draw(|frame| draw(frame, &app))?;
@@ -707,6 +770,7 @@ mod tests {
             .unwrap();
         assert!(app.refresh());
         assert_eq!(app.status, "moved to trash（Ctrl-Z 可撤销）");
+        assert_eq!(app.status_kind, StatusKind::Success);
         assert!(app.pending_op.is_none());
 
         app.pending_op = Some(OperationKind::Rename);
@@ -737,6 +801,7 @@ mod tests {
             .unwrap();
         assert!(app.refresh());
         assert_eq!(app.status, "moved to trash（Ctrl-Z 可撤销）");
+        assert_eq!(app.status_kind, StatusKind::Success);
 
         // Sending the automatic query must not flash "searching" over the
         // operation feedback either.
@@ -764,9 +829,58 @@ mod tests {
         assert!(app.refresh());
         assert_eq!(app.results.len(), 1);
         assert_eq!(app.status, "moved to trash（Ctrl-Z 可撤销）");
+        assert_eq!(app.status_kind, StatusKind::Success);
 
         // Editing the query clears the sticky operation message.
         handle_paste(&mut app, "x");
         assert!(app.status.contains("搜索中"));
+        assert_eq!(app.status_kind, StatusKind::Info);
+    }
+
+    #[test]
+    fn query_errors_and_operation_failures_use_error_status_kind() {
+        let mut app = App::new();
+        app.query = "(".into();
+        app.submitted_query = "(".into();
+        let (sender, receiver) = mpsc::channel();
+        app.query_receiver = receiver;
+        sender
+            .send(QueryResponse {
+                generation: app.generation,
+                offset: 0,
+                result: Err("查询语法错误：unclosed quote".into()),
+            })
+            .unwrap();
+        assert!(app.refresh());
+        assert_eq!(app.status_kind, StatusKind::Error);
+        assert!(app.status.contains("查询语法错误"));
+
+        app.pending_op = Some(OperationKind::Open);
+        let (sender, receiver) = mpsc::channel();
+        app.op_receiver = receiver;
+        sender
+            .send(OperationResponse {
+                kind: OperationKind::Open,
+                result: Err("permission denied".into()),
+            })
+            .unwrap();
+        assert!(app.refresh());
+        assert_eq!(app.status_kind, StatusKind::Error);
+        assert_eq!(app.status, "permission denied");
+        assert!(app.sticky_status.is_none());
+    }
+
+    #[test]
+    fn busy_states_animate_only_while_work_is_in_flight() {
+        let mut app = App::new();
+        assert!(!app.animating());
+        app.searching = true;
+        assert!(app.animating());
+        app.searching = false;
+        app.loading_more = true;
+        assert!(app.animating());
+        app.loading_more = false;
+        app.pending_op = Some(OperationKind::Rename);
+        assert!(app.animating());
     }
 }

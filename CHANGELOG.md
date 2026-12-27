@@ -10,6 +10,10 @@ All notable changes to FlashFind are documented in this file.
 - Added TUI Search shortcuts: `Ctrl-U` clears the query (or rename buffer), `Ctrl-W` deletes the previous word on grapheme boundaries, and `Home`/`End` jump to the first/last loaded result and load more near the end.
 - Added clear TUI states for empty query help, searching, loading more, no matches, and operation progress; result titles now show position/loaded count (`200+` when more pages exist) and the active sort.
 - Added compact TUI key hints for 32–63 column terminals and explicit “没有可操作的结果” feedback when an action is pressed without a selection.
+- Added an `F1` help overlay (search syntax, shortcuts, sort directions; compact form for short terminals) and width-aware footer hints that surface `F1 帮助` on compact layouts.
+- Added a semantic TUI theme: terminal-default text, dimmed parent paths and metadata, bold filenames, yellow bold+underline matches, colored directory/symlink codes (`D`/`L`), reverse-video full-row selection with a `▌` gutter, rounded active-panel borders, and `✓`/`!`/`✗` status icons plus a spinner while work is in flight. `NO_COLOR` and `TERM=dumb` switch to a modifier-only monochrome theme.
+- Added structured empty, no-match, searching, and query-error states in the result area; the initial screen now shows example queries and an `F1` hint instead of bare instructions.
+- Added a compact single-line search/rename bar when terminal height is below 20 rows, saving two rows for results.
 
 ### Security
 
@@ -30,6 +34,7 @@ All notable changes to FlashFind are documented in this file.
 - Added a single-term top-k relevance path using partial selection instead of sorting the full candidate window, switched compound AND/OR evaluation from `BTreeMap` to `HashMap`, and added a deterministic FTS `rowid` tie-breaker.
 - Reuse cached prepared DELETE statements for batched file refreshes and avoid a database directory lookup for existing non-directory watcher events.
 - TUI redraws only on state/terminal changes, builds list rows only for the visible viewport, and folds highlight literals once per frame instead of per row.
+- Spinner animation redraws only while a search, load-more, or file operation is actually in flight; idle terminals remain redraw-free.
 - Eliminated quadratic watcher event deduplication/subtree pruning with a position map and ancestor set; incremental refresh now stats each changed path once and reuses that metadata for exclusion checks.
 - Root reconciliation now checks SQLite `PRAGMA data_version` every 2 seconds and only re-aggregates the full `files` table when roots change (or on a 30-second safety pass).
 - Removed a duplicate `name_folded` column/allocation from every search candidate and reduced the idle writer poll interval from 100 ms to 25 ms for faster index/remove round trips.
@@ -39,10 +44,10 @@ All notable changes to FlashFind are documented in this file.
 - File operations in the TUI (open, reveal, rename, delete, undo) run on a background worker with pending/busy feedback, so slow trash copies or IPC cannot freeze rendering or key handling.
 - `roots remove` is executed by the daemon writer over IPC when a compatible daemon is running, stopping the watch immediately instead of waiting for the 2-second reconciliation loop.
 - Rename now rejects identical source/destination paths and reports the destination on success; CLI/TUI feedback is command-appropriate (`flashfind trash restore` for CLI delete, `Ctrl-Z` hint for TUI delete).
-- TUI delete confirmation shows the target path (middle-ellipsized to keep both path ends when very long), keeps operation feedback visible across the automatic refresh query, and always keeps the confirmation prompt visible on 24-row terminals.
+- TUI delete confirmation shows the target path (middle-ellipsized to keep both path ends when very long), keeps operation feedback visible across the automatic refresh query, and always keeps the confirmation prompt visible on 24-row terminals. Both confirmation and help dialogs clear the full frame before rendering, eliminating background border/gutter fragments, and delete prompts use styled `[y/Enter] 确认`/`[Esc] 取消` hints.
 - TUI file actions are disabled while the query is debouncing/loading so Enter/F2/Delete can never target stale rows from the previous query.
-- TUI rename mode shows the source path, cancels empty/unchanged input without sending a request, and supports `Ctrl-U`.
-- TUI status hints become responsive to terminal width; terminals smaller than 24×7 show a clear minimum-size message.
+- TUI rename mode has a compact `重命名 · Esc 取消` title with the source path middle-ellipsized on the secondary status line, cancels empty/unchanged input without sending a request, and supports `Ctrl-U`.
+- TUI status hints pick progressively wider key sets by measured display width; result titles show the active sort with a direction arrow (`名称 ↑`, `大小 ↓`); terminals smaller than 24×7 show a clear minimum-size message.
 - Highlighting now strips parentheses from literals and lowercases each value/literal character once per row instead of per comparison.
 - Daemon logs `--follow` handles transient missing files, rotation/truncation, and UTF-8 sequences split across reads without exiting or corrupting output.
 - CLI file-operation path arguments (`open`, `reveal`, `rename`, `delete`, `roots remove`) resolve relative to the CLI caller's cwd, matching `index` root handling.
@@ -59,6 +64,8 @@ All notable changes to FlashFind are documented in this file.
 - Relative CLI file operations could previously be resolved against the daemon's working directory rather than the caller's; all path operands are now absolutized before IPC.
 - Fixed TUI operation success hints being immediately overwritten by the refresh query.
 - Fixed TUI delete dialog clipping at 20-row/24-row terminal heights.
+- Fixed TUI query syntax errors displaying “没有匹配结果” in the empty result area; errors now render in the result body with error styling.
+- Fixed modal overlays leaving selected-row/border fragments visible beside the dialog, help columns misaligning for wide Chinese keys, and footer hints clipping near 64/115 columns.
 - Bumped the IPC protocol to version 10 for the `RemoveRoot` request.
 - Fixed rename and trash restore overwrite races, symlink-following coordination files, and stale-result actions during TUI search debounce.
 

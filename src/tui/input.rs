@@ -7,7 +7,7 @@ use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{operate, App, Mode, OperationKind};
+use super::{operate, App, Mode, OperationKind, StatusKind};
 
 pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
     match app.mode {
@@ -33,6 +33,7 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
                 app.query_edited();
             }
             KeyCode::Esc => return Ok(true),
+            KeyCode::F(1) => app.mode = Mode::Help,
             KeyCode::Up => app.selected = app.selected.saturating_sub(1),
             KeyCode::Down => {
                 app.selected = (app.selected + 1).min(app.results.len().saturating_sub(1));
@@ -113,12 +114,16 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
             KeyCode::Enter => {
                 app.mode = Mode::Search;
                 let Some(from) = app.rename_from.take() else {
-                    app.set_status("没有可重命名的文件");
+                    app.set_status_with(StatusKind::Warning, "没有可重命名的文件");
                     return Ok(false);
                 };
                 match decide_rename(&from, &app.rename) {
-                    RenameDecision::Empty => app.set_status("名称为空，已取消重命名"),
-                    RenameDecision::Unchanged => app.set_status("名称未更改，已取消重命名"),
+                    RenameDecision::Empty => {
+                        app.set_status_with(StatusKind::Warning, "名称为空，已取消重命名")
+                    }
+                    RenameDecision::Unchanged => {
+                        app.set_status_with(StatusKind::Warning, "名称未更改，已取消重命名")
+                    }
                     RenameDecision::Rename { to } => {
                         app.start_operation(OperationKind::Rename, Request::Rename { from, to });
                     }
@@ -146,6 +151,11 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
                 app.confirm_delete_path = None;
             }
         },
+        Mode::Help => match code {
+            KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter => app.mode = Mode::Search,
+            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => return Ok(true),
+            _ => {}
+        },
     }
     Ok(false)
 }
@@ -160,7 +170,7 @@ pub(super) fn handle_paste(app: &mut App, text: &str) {
             }
         }
         Mode::Rename => app.rename.push_str(&text),
-        Mode::ConfirmDelete => {}
+        Mode::ConfirmDelete | Mode::Help => {}
     }
 }
 
@@ -568,6 +578,50 @@ mod tests {
             receiver.try_recv().unwrap().request,
             Request::Undo
         ));
+    }
+
+    #[test]
+    fn f1_opens_help_and_closes_with_f1_esc_or_enter() {
+        let mut app = App::new();
+        app.query = "needle".into();
+        handle_key(&mut app, KeyCode::F(1), KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Help);
+        handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).unwrap();
+        handle_paste(&mut app, "ignored");
+        assert_eq!(app.mode, Mode::Help);
+        assert_eq!(app.query, "needle");
+        handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        handle_key(&mut app, KeyCode::F(1), KeyModifiers::NONE).unwrap();
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        handle_key(&mut app, KeyCode::F(1), KeyModifiers::NONE).unwrap();
+        handle_key(&mut app, KeyCode::F(1), KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        handle_key(&mut app, KeyCode::F(1), KeyModifiers::NONE).unwrap();
+        assert!(handle_key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).unwrap());
+    }
+
+    #[test]
+    fn empty_and_unchanged_rename_inputs_report_warnings() {
+        let mut app = App::new();
+        app.query = "x".into();
+        app.submitted_query = "x".into();
+        app.results = vec![result("/tmp/report.txt")];
+        app.selected = 0;
+
+        handle_key(&mut app, KeyCode::F(2), KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Rename);
+        app.rename.clear();
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.status_kind, StatusKind::Warning);
+        assert!(app.status.contains("名称为空"), "{}", app.status);
+
+        handle_key(&mut app, KeyCode::F(2), KeyModifiers::NONE).unwrap();
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.status_kind, StatusKind::Warning);
+        assert!(app.status.contains("未更改"), "{}", app.status);
     }
 
     #[test]

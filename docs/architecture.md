@@ -92,10 +92,11 @@ A few invariants keep the split from decaying:
 
 ## TUI runtime
 
-- The event loop polls for terminal input and worker results but only redraws when visible state changes; list rows are built only for the visible viewport.
+- The event loop polls for terminal input and worker results but only redraws when visible state changes; list rows are built only for the visible viewport. While a query, load-more request, or file operation is in flight it polls at 70 ms to animate a spinner, then returns to redraw-free idle polling.
 - Query edits are debounced (110 ms) and executed on a query worker; obsolete generations are discarded. File operations run on a separate operation worker with one in-flight op, keeping rendering and typing responsive during slow trash copies or IPC.
-- Input is sanitized against control characters. File actions are blocked while a query is debouncing/loading so stale rows cannot be opened, renamed, or deleted; actions without a selection report why. Delete confirmation displays a middle-ellipsized target path (always keeping the prompt visible), and operation feedback remains visible across the automatic post-operation refresh query.
-- Highlight literals are folded once per frame; narrow terminals (32–63 columns) keep a compact key hint visible while smaller terminals show the minimum-size message.
+- Input is sanitized against control characters. File actions are blocked while a query is debouncing/loading so stale rows cannot be opened, renamed, or deleted; actions without a selection report why. Delete confirmation displays a middle-ellipsized target path (always keeping the prompt visible), and operation feedback remains visible across the automatic post-operation refresh query. Modals (`确认删除`, `F1` help) clear the full frame before rendering so no background fragments peek around the dialog.
+- The semantic theme follows the terminal palette (Reset/DIM/BOLD/UNDERLINED/REVERSED) and disables color under `NO_COLOR` or `TERM=dumb`; selected rows use full-width reverse video with a `▌` gutter, parent paths are dimmed, filenames bold, and matched text yellow bold+underline. Status feedback adds `✓/!/✗` icons and severity styles.
+- Highlight literals are folded once per frame; footer hints are chosen by measured display width (full/medium/compact/minimal), and when terminal height is below 20 rows the search/rename box collapses to a single input line. Help has a compact form for short terminals.
 - A panic hook and explicit cleanup restore raw mode, bracketed paste, alternate screen, and cursor visibility on every exit path.
 
 ## IPC isolation
