@@ -13,6 +13,7 @@ import os
 import pathlib
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -137,6 +138,105 @@ def test_lifecycle(binary: pathlib.Path) -> str:
             "post-auto-start watch event",
         )
         return f"lifecycle: restart {pid_one}->{pid_two}; auto-start watcher {elapsed:.2f} ms"
+    finally:
+        s.cleanup()
+
+
+def test_index_and_ipc_hardening(binary: pathlib.Path) -> str:
+    s = Sandbox.create(binary, "hardening")
+    try:
+        (s.root / "seed.txt").write_text("x")
+        s.run("index", s.root)
+        s.start()
+        state = s.data / "flashfind"
+        if os.name == "posix":
+            assert (state.stat().st_mode & 0o777) == 0o700
+            assert ((state / "ipc.token").stat().st_mode & 0o777) == 0o600
+
+        # Relative roots must resolve against the CLI caller's cwd, not the daemon's.
+        caller = s.work / "caller-cwd"
+        relproj = caller / "relproj"
+        relproj.mkdir(parents=True)
+        (relproj / "relative-right-file.txt").write_text("x")
+        subprocess.run(
+            [str(binary), "index", "./relproj"],
+            cwd=caller,
+            env=s.env,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        relative_hits = s.run("search", "relative-right-file", "--limit", "5", capture=True).stdout
+        assert str(relproj) in relative_hits, relative_hits
+
+        # A root added through IPC must be watched before its scan starts.
+        newroot = s.work / "new-root"
+        newroot.mkdir()
+        (newroot / "initial-new-root-file.txt").write_text("x")
+        s.run("index", newroot)
+        (newroot / "late-after-scan.txt").write_text("x")
+        wait_for(
+            lambda: "late-after-scan" in s.run("search", "late-after-scan", "--limit", "5", capture=True).stdout,
+            "late file created right after IPC index",
+            timeout=5,
+        )
+
+        def watched_count() -> int:
+            line = next(
+                line for line in s.run("daemon", "status", capture=True).stdout.splitlines()
+                if line.startswith("watcher:")
+            )
+            return int(line.split("roots ", 1)[1].split(",", 1)[0])
+
+        wait_for(lambda: watched_count() == 3, "three watched roots", timeout=5)
+        s.run("roots", "remove", relproj)
+        wait_for(lambda: watched_count() == 2, "watched root count after remove", timeout=8)
+
+        # Oversized unauthenticated requests are rejected without killing the daemon.
+        endpoint = (state / "daemon.addr").read_text().strip()
+        host, port = endpoint.rsplit(":", 1)
+        chunks = []
+        try:
+            with socket.create_connection((host, int(port)), timeout=5) as connection:
+                connection.sendall(b"a" * (64 * 1024 + 1))
+                connection.shutdown(socket.SHUT_WR)
+                while True:
+                    chunk = connection.recv(512)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+        except ConnectionResetError:
+            # Closing with unread oversized bytes may reset the connection;
+            # rejection is still the expected behavior.
+            pass
+        response = b"".join(chunks)
+        if response:
+            assert b"Error" in response, response
+        assert "daemon: running" in s.run("daemon", "status", capture=True).stdout
+
+        # An already-listening endpoint (for example an older daemon) blocks `daemon run`.
+        other = Sandbox.create(binary, "live-endpoint")
+        listener = socket.socket()
+        try:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            other_state = other.data / "flashfind"
+            other_state.mkdir(parents=True)
+            (other_state / "daemon.addr").write_text(f"127.0.0.1:{listener.getsockname()[1]}")
+            refused = subprocess.run(
+                [str(binary), "daemon", "run"],
+                env=other.env,
+                text=True,
+                capture_output=True,
+            )
+            assert refused.returncode != 0
+            assert "already listening" in refused.stderr, refused.stderr
+        finally:
+            listener.close()
+            other.cleanup()
+        return "relative root, watch-before-scan, root count, IPC size limit, live endpoint guard, private permissions"
     finally:
         s.cleanup()
 
@@ -266,7 +366,13 @@ def main() -> int:
     binary = args.binary.resolve()
     if not binary.is_file():
         parser.error(f"binary not found: {binary}")
-    tests = [test_endpoint_isolation, test_lifecycle, test_stale_state, test_burst_consistency]
+    tests = [
+        test_endpoint_isolation,
+        test_lifecycle,
+        test_index_and_ipc_hardening,
+        test_stale_state,
+        test_burst_consistency,
+    ]
     if not args.quick:
         tests.append(lambda current: test_large_rename(current, 10))
     tests += [test_concurrent_open, test_crash_recovery]

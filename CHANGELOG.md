@@ -13,13 +13,20 @@ All notable changes to FlashFind are documented in this file.
 
 - Refuse `rename` when the destination already exists instead of silently replacing it.
 - Enforce a single daemon per data directory with an exclusive `daemon.lock`.
-- Route `flashfind index` through the daemon writer when a daemon is running; the daemon no longer rebuilds roots that already contain entries, removing duplicate full scans and concurrent writers.
+- Route `flashfind index` through the daemon writer when a daemon is running; new roots are watched before their scan starts, duplicate rebuilds are avoided for IPC-indexed roots, and concurrent index requests are rejected instead of occupying both IPC workers.
+- Resolve relative `flashfind index` roots in the calling CLI's working directory before sending them over IPC.
 - Restore relevance ordering: exact names rank above prefix matches above substrings, and AND queries sum per-term quality instead of discarding term scores.
 - Make paged searches deterministic using a fixed candidate window, so TUI "load more" and `--offset` pages cannot shift or duplicate rows.
 - Order FTS candidates by rank instead of unspecified row order.
 - Sort `name` results by entry file name (case-folded) rather than full path.
-- Normalize names to NFC in addition to lowercasing, with schema v2 migration, so NFD filenames (macOS) match NFC queries.
-- Skip non-UTF-8 paths instead of storing lossy aliases that could collide or target the wrong file; canonicalize index roots and reject overlapping/symlinked roots.
+- Normalize names to NFC in addition to lowercasing (schema v3 migration) so macOS NFD filenames match NFC queries; remove stale lossy U+FFFD aliases whose paths no longer exist while keeping real files.
+- Preserve the user-chosen root spelling instead of storing OS-canonical paths, avoiding Windows `\\?\` prefixes and macOS `/private` path rewrites while still resolving overlaps physically.
+- Run daemon reconciliation and degraded fallback timers after every event-loop pass so sustained filesystem activity cannot starve them.
+- Track watched roots in a set so `watched_roots` diagnostics stay accurate after removing a root.
+- Refuse `daemon run` while another endpoint is already listening, including lockless older daemons.
+- Publish IPC tokens atomically through a synced `0600` temporary file and no-replace hard link; create private directories with `0700` from the start.
+- Keep trash purge entries when metadata lookup or deletion fails for reasons other than `NotFound`.
+- Skip non-UTF-8 paths instead of storing lossy aliases that could collide or target the wrong file; normalize index roots (preserving spelling) and reject physically overlapping/symlinked roots.
 - Serialize trash journal changes across processes with a file lock, write journals through a unique synced temporary file, preserve symlinks during cross-filesystem copies, and keep entries whose purge deletion fails.
 - Degrade gracefully when a native watch cannot be established: mark watcher `degraded`, retry the watch, and periodically rescan unwatched roots instead of stopping the index writer.
 

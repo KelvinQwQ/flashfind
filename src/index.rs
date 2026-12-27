@@ -136,7 +136,7 @@ pub(super) struct PageCache {
 pub struct Index {
     connection: Connection,
     database_path: PathBuf,
-    excluded_data_dir: Option<PathBuf>,
+    excluded_data_dirs: Vec<PathBuf>,
     exclude: Vec<String>,
     /// Interior mutability keeps search methods taking `&self` while caching a
     /// page ranking. An `Index` is owned by a single thread at a time (one
@@ -153,18 +153,23 @@ impl Index {
     pub fn open_default() -> Result<Self> {
         let data_dir = crate::ensure_data_dir()?;
         let config = crate::config::load()?;
-        // Use the resolved path so watcher events, which report canonical
-        // paths, always match the excluded data directory.
-        let excluded_data_dir = fs::canonicalize(&data_dir).unwrap_or(data_dir);
-        Self::open_with_excluded_data_dir(
-            excluded_data_dir.join("index.sqlite3"),
-            Some(excluded_data_dir),
+        // Keep both spellings: watcher paths and normalized roots may use
+        // either the raw data-directory path or its symlink-resolved form.
+        let mut excluded_data_dirs = vec![data_dir.clone()];
+        if let Ok(canonical) = fs::canonicalize(&data_dir) {
+            if canonical != data_dir {
+                excluded_data_dirs.push(canonical);
+            }
+        }
+        Self::open_with_excluded_data_dirs(
+            data_dir.join("index.sqlite3"),
+            excluded_data_dirs,
             config.exclude,
         )
     }
 
     pub fn open(database: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_excluded_data_dir(database, None, Vec::new())
+        Self::open_with_excluded_data_dirs(database, Vec::new(), Vec::new())
     }
 
     /// Replaces the exclusion patterns used for subsequent scans and refreshes.
@@ -172,9 +177,9 @@ impl Index {
         self.exclude = patterns;
     }
 
-    fn open_with_excluded_data_dir(
+    fn open_with_excluded_data_dirs(
         database: impl AsRef<Path>,
-        excluded_data_dir: Option<PathBuf>,
+        excluded_data_dirs: Vec<PathBuf>,
         exclude: Vec<String>,
     ) -> Result<Self> {
         let database_path = database.as_ref().to_path_buf();
@@ -203,10 +208,22 @@ impl Index {
         Ok(Self {
             connection,
             database_path,
-            excluded_data_dir,
+            excluded_data_dirs,
             exclude,
             page_cache: RefCell::new(None),
         })
+    }
+
+    /// Whether `path` belongs to FlashFind's own data directory and must not
+    /// be indexed or reacted to as a filesystem event.
+    pub fn is_internal_path(&self, path: &Path) -> bool {
+        self.excluded_data_dirs
+            .iter()
+            .any(|directory| path.starts_with(directory))
+            || self
+                .database_path
+                .parent()
+                .is_some_and(|directory| path.starts_with(directory))
     }
 
     /// SQLite's cross-connection revision counter for this database.

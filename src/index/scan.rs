@@ -17,8 +17,7 @@ impl Index {
     /// inaccessible children are skipped rather than aborting the whole index.
     pub fn index_root(&mut self, root: impl AsRef<Path>) -> Result<IndexStats> {
         self.invalidate_page_cache();
-        let root = canonical_root(root.as_ref())?;
-        self.ensure_root_is_nonoverlapping(&root)?;
+        let root = self.prepare_root(root)?;
         let root_text = root
             .to_str()
             .context("index root path is not valid UTF-8")?
@@ -29,7 +28,7 @@ impl Index {
         )?;
         let (sender, receiver) = mpsc::sync_channel(SCAN_CHANNEL_CAPACITY);
         let walk_root = root.clone();
-        let excluded_data_dir = self.excluded_data_dir.clone();
+        let excluded_data_dirs = self.excluded_data_dirs.clone();
         let overrides = self.overrides_for(&root)?;
         let worker_sender = sender.clone();
 
@@ -46,9 +45,12 @@ impl Index {
                 if let Some(overrides) = overrides {
                     builder.overrides(overrides);
                 }
-                if let Some(excluded_data_dir) = excluded_data_dir {
-                    builder
-                        .filter_entry(move |entry| !entry.path().starts_with(&excluded_data_dir));
+                if !excluded_data_dirs.is_empty() {
+                    builder.filter_entry(move |entry| {
+                        !excluded_data_dirs
+                            .iter()
+                            .any(|directory| entry.path().starts_with(directory))
+                    });
                 }
                 builder.build_parallel().run(|| {
                     let sender = worker_sender.clone();
@@ -65,6 +67,15 @@ impl Index {
         })
     }
 
+    /// Validates `root` and returns the normalized absolute path that
+    /// [`Self::index_root`] stores and watches. Callers that must establish a
+    /// watcher before a scan can resolve the root first.
+    pub fn prepare_root(&self, root: impl AsRef<Path>) -> Result<PathBuf> {
+        let root = normalize_root_path(root.as_ref())?;
+        self.ensure_root_is_nonoverlapping(&root)?;
+        Ok(root)
+    }
+
     /// Unregisters a root and deletes its indexed entries.
     ///
     /// Returns whether the root was registered. A running daemon notices the
@@ -72,26 +83,48 @@ impl Index {
     pub fn remove_root(&mut self, root: impl AsRef<Path>) -> Result<bool> {
         self.invalidate_page_cache();
         let absolute = absolute_normalized(root.as_ref())?;
-        let resolved = fs::canonicalize(&absolute).unwrap_or(absolute);
-        let root = path_text(&resolved);
+        let absolute_text = absolute.to_str().map(str::to_owned);
+        let canonical = fs::canonicalize(&absolute).ok();
+        let targets = self
+            .indexed_roots()?
+            .into_iter()
+            .filter(|existing| {
+                absolute_text.as_deref() == existing.to_str()
+                    || canonical.as_ref().is_some_and(|canonical| {
+                        fs::canonicalize(existing)
+                            .ok()
+                            .is_some_and(|existing| existing == *canonical)
+                    })
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return Ok(false);
+        }
         let transaction = self.connection.transaction()?;
-        let existed: bool = transaction.query_row(
-            "SELECT EXISTS (SELECT 1 FROM roots WHERE root = ?1)",
-            [&root],
-            |row| row.get(0),
-        )?;
-        remove_root(&transaction, &root)?;
-        transaction.execute("DELETE FROM roots WHERE root = ?1", [&root])?;
+        for target in targets {
+            let root_text = path_text(&target);
+            remove_root(&transaction, &root_text)?;
+            transaction.execute("DELETE FROM roots WHERE root = ?1", [&root_text])?;
+        }
         transaction.commit()?;
-        Ok(existed)
+        Ok(true)
     }
 
     fn ensure_root_is_nonoverlapping(&self, candidate: &Path) -> Result<()> {
+        let candidate_canonical = fs::canonicalize(candidate).ok();
         for existing in self.indexed_roots()? {
             if existing == candidate {
                 continue;
             }
-            if candidate.starts_with(&existing) || existing.starts_with(candidate) {
+            let existing_canonical = fs::canonicalize(&existing).ok();
+            let overlaps = match (&candidate_canonical, &existing_canonical) {
+                (Some(candidate_canonical), Some(existing_canonical)) => {
+                    candidate_canonical.starts_with(existing_canonical)
+                        || existing_canonical.starts_with(candidate_canonical)
+                }
+                _ => candidate.starts_with(&existing) || existing.starts_with(candidate),
+            };
+            if overlaps {
                 bail!(
                     "index root {} overlaps existing root {}; remove one of them first",
                     candidate.display(),
@@ -232,7 +265,7 @@ impl Index {
         }
         let (sender, receiver) = mpsc::sync_channel(SCAN_CHANNEL_CAPACITY);
         let walk_root = path.clone();
-        let excluded_data_dir = self.excluded_data_dir.clone();
+        let excluded_data_dirs = self.excluded_data_dirs.clone();
         let worker_sender = sender.clone();
 
         std::thread::scope(|scope| {
@@ -248,9 +281,12 @@ impl Index {
                 if let Some(overrides) = overrides {
                     builder.overrides(overrides);
                 }
-                if let Some(excluded_data_dir) = excluded_data_dir {
-                    builder
-                        .filter_entry(move |entry| !entry.path().starts_with(&excluded_data_dir));
+                if !excluded_data_dirs.is_empty() {
+                    builder.filter_entry(move |entry| {
+                        !excluded_data_dirs
+                            .iter()
+                            .any(|directory| entry.path().starts_with(directory))
+                    });
                 }
                 builder.build_parallel().run(|| {
                     let sender = worker_sender.clone();
@@ -387,28 +423,37 @@ fn insert_path(
     Ok(true)
 }
 
-fn canonical_root(path: &Path) -> Result<PathBuf> {
+fn normalize_root_path(path: &Path) -> Result<PathBuf> {
     let absolute = absolute_normalized(path)?;
     if !absolute.is_dir() {
         bail!("index root is not a directory: {}", absolute.display());
     }
-    let canonical = fs::canonicalize(&absolute)
-        .with_context(|| format!("could not resolve index root {}", absolute.display()))?;
-    if canonical.to_str().is_none() {
-        bail!(
-            "index root path is not valid UTF-8: {}",
-            canonical.display()
-        );
+    if absolute.to_str().is_none() {
+        bail!("index root path is not valid UTF-8: {}", absolute.display());
     }
-    Ok(canonical)
+    Ok(absolute)
 }
 
 fn absolute_normalized(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        Ok(std::env::current_dir()?.join(path))
+        std::env::current_dir()?.join(path)
+    };
+    // Keep the spelling the user chose (including symlinked directories) so
+    // stored paths stay portable and match watcher event prefixes. Physical
+    // resolution is only used for overlap checks.
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
     }
+    Ok(cleaned)
 }
 
 fn path_text(path: &Path) -> String {

@@ -45,10 +45,15 @@ pub(crate) enum WriterCommand {
 #[derive(Clone)]
 pub(crate) struct WriterHandle {
     sender: mpsc::Sender<WriterCommand>,
+    index_gate: Arc<Mutex<()>>,
 }
 
 impl WriterHandle {
     pub(crate) fn index_roots(&self, roots: Vec<PathBuf>) -> Result<Vec<IndexedRootStats>> {
+        let _gate = self
+            .index_gate
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("another index operation is already running"))?;
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
         self.sender
             .send(WriterCommand::Index {
@@ -65,38 +70,139 @@ impl WriterHandle {
 
 fn writer_channel() -> (WriterHandle, mpsc::Receiver<WriterCommand>) {
     let (sender, receiver) = mpsc::channel();
-    (WriterHandle { sender }, receiver)
+    (
+        WriterHandle {
+            sender,
+            index_gate: Arc::new(Mutex::new(())),
+        },
+        receiver,
+    )
 }
 
-fn drain_writer_commands(commands: &mpsc::Receiver<WriterCommand>, index: &mut Index) {
-    while let Ok(WriterCommand::Index { roots, reply }) = commands.try_recv() {
-        let mut stats = Vec::new();
-        let mut failure = None;
-        for root in roots {
-            match index.index_root(&root) {
-                Ok(result) => stats.push(IndexedRootStats {
-                    path: root,
-                    indexed: result.indexed,
-                    skipped: result.skipped,
-                }),
-                Err(error) => {
-                    failure = Some(format!("could not index {}: {error:#}", root.display()));
-                    break;
+fn ensure_root_watched(
+    watcher: &mut RecommendedWatcher,
+    root: &Path,
+    roots: &mut Vec<PathBuf>,
+    watched: &mut HashSet<PathBuf>,
+    unwatched: &mut HashSet<PathBuf>,
+) {
+    if !roots.iter().any(|known| known == root) {
+        roots.push(root.to_path_buf());
+    }
+    if watched.contains(root) {
+        return;
+    }
+    match watcher.watch(root, RecursiveMode::Recursive) {
+        Ok(()) => {
+            watched.insert(root.to_path_buf());
+            unwatched.remove(root);
+        }
+        Err(error) => {
+            eprintln!(
+                "could not watch {}: {error:#}; falling back to periodic rescans",
+                root.display()
+            );
+            unwatched.insert(root.to_path_buf());
+        }
+    }
+}
+
+fn publish_watch_health(
+    health: &Arc<Mutex<WatcherHealth>>,
+    watched: &HashSet<PathBuf>,
+    unwatched: &HashSet<PathBuf>,
+) {
+    let mut state = health.lock().expect("watcher health lock poisoned");
+    state.watched_roots = watched.len();
+    if unwatched.is_empty() {
+        if matches!(state.state.as_str(), "degraded" | "initializing") {
+            state.state = "healthy".into();
+            state.last_error = None;
+        }
+    } else if matches!(
+        state.state.as_str(),
+        "healthy" | "degraded" | "initializing"
+    ) {
+        let message = format!(
+            "{} root(s) could not be watched; periodic rescan fallback active (Linux: check fs.inotify.max_user_watches)",
+            unwatched.len()
+        );
+        state.state = "degraded".into();
+        if state.last_error.as_deref() != Some(message.as_str()) {
+            state.last_error = Some(message);
+        }
+    }
+}
+
+fn process_writer_commands(
+    commands: &mpsc::Receiver<WriterCommand>,
+    index: &mut Index,
+    watcher: &mut RecommendedWatcher,
+    roots: &mut Vec<PathBuf>,
+    watched: &mut HashSet<PathBuf>,
+    unwatched: &mut HashSet<PathBuf>,
+) -> bool {
+    let mut processed = false;
+    while let Ok(command) = commands.try_recv() {
+        processed = true;
+        match command {
+            WriterCommand::Index {
+                roots: requested,
+                reply,
+            } => {
+                let mut stats = Vec::new();
+                let mut failure = None;
+                for requested_root in requested {
+                    let resolved = match index.prepare_root(&requested_root) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            failure = Some(format!(
+                                "could not index {}: {error:#}",
+                                requested_root.display()
+                            ));
+                            break;
+                        }
+                    };
+                    // Watch before scanning so changes made during the scan
+                    // are queued as events instead of falling through a gap.
+                    ensure_root_watched(watcher, &resolved, roots, watched, unwatched);
+                    match index.index_root(&resolved) {
+                        Ok(result) => stats.push(IndexedRootStats {
+                            path: requested_root,
+                            indexed: result.indexed,
+                            skipped: result.skipped,
+                        }),
+                        Err(error) => {
+                            failure = Some(format!(
+                                "could not index {}: {error:#}",
+                                requested_root.display()
+                            ));
+                            break;
+                        }
+                    }
                 }
+                let outcome = match failure {
+                    Some(message) => Err(message),
+                    None => Ok(stats),
+                };
+                let _ = reply.send(outcome);
             }
         }
-        let outcome = match failure {
-            Some(message) => Err(message),
-            None => Ok(stats),
-        };
-        let _ = reply.send(outcome);
     }
+    processed
 }
 
 /// The daemon owns writes and filesystem notifications. TUI clients only read
 /// through a separate SQLite connection managed by this local IPC server.
 pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()> {
     let _instance_lock = manage::acquire_daemon_lock()?;
+    // The lock only protects builds that know about it. Refuse to start while
+    // any older daemon is still listening for this data directory.
+    if crate::client::daemon_is_listening() {
+        bail!(
+            "another FlashFind daemon is already listening for this data directory; stop it before starting this version"
+        );
+    }
     let listener = TcpListener::bind(LOOPBACK_ADDRESS)
         .context("could not bind a local FlashFind IPC endpoint")?;
     listener.set_nonblocking(true)?;
@@ -224,8 +330,8 @@ pub(crate) fn index_writer(
     )?;
     let mut index = Index::open_default()?;
     let watch_started = Instant::now();
-    let mut watched_roots = 0;
-    let mut unwatched: Vec<PathBuf> = Vec::new();
+    let mut watched: HashSet<PathBuf> = HashSet::new();
+    let mut unwatched: HashSet<PathBuf> = HashSet::new();
     for root in &roots {
         if !root.is_dir() {
             eprintln!("skip unavailable root: {}", root.display());
@@ -235,35 +341,28 @@ pub(crate) fn index_writer(
             let mut state = health.lock().expect("watcher health lock poisoned");
             state.state = "initializing".into();
             state.initializing_root = Some(root.display().to_string());
-            state.watched_roots = watched_roots;
+            state.watched_roots = watched.len();
         }
         match watcher.watch(root, RecursiveMode::Recursive) {
-            Ok(()) => watched_roots += 1,
+            Ok(()) => {
+                watched.insert(root.clone());
+            }
             Err(error) => {
                 eprintln!(
                     "could not watch {}: {error:#}; falling back to periodic rescans",
                     root.display()
                 );
-                unwatched.push(root.clone());
+                unwatched.insert(root.clone());
             }
         }
     }
     {
         let mut state = health.lock().expect("watcher health lock poisoned");
-        state.watched_roots = watched_roots;
         state.initializing_root = None;
         state.initial_watch_ms = Some(watch_started.elapsed().as_millis() as u64);
-        if unwatched.is_empty() {
-            state.state = "healthy".into();
-            state.last_error = None;
-        } else {
-            state.state = "degraded".into();
-            state.last_error = Some(format!(
-                "{} root(s) could not be watched; periodic rescan fallback active (Linux: check fs.inotify.max_user_watches)",
-                unwatched.len()
-            ));
-        }
     }
+    publish_watch_health(health, &watched, &unwatched);
+
     let mut last_fallback = Instant::now();
     let mut last_reconcile = Instant::now();
     let empty_roots = index
@@ -337,136 +436,109 @@ pub(crate) fn index_writer(
                 let recovery_started = Instant::now();
                 let recovery_succeeded = apply_events(&mut index, &roots, events);
                 if needs_recovery {
-                    let mut state = health.lock().expect("watcher health lock poisoned");
-                    state.last_recovery_ms = Some(recovery_started.elapsed().as_millis() as u64);
-                    if recovery_succeeded {
-                        state.state = "healthy".into();
-                    } else {
-                        state.state = "failed".into();
-                        state.last_error = Some("filesystem overflow recovery failed".into());
+                    {
+                        let mut state = health.lock().expect("watcher health lock poisoned");
+                        state.last_recovery_ms =
+                            Some(recovery_started.elapsed().as_millis() as u64);
+                        if recovery_succeeded {
+                            state.state = "healthy".into();
+                        } else {
+                            state.state = "failed".into();
+                            state.last_error = Some("filesystem overflow recovery failed".into());
+                        }
                     }
+                    publish_watch_health(health, &watched, &unwatched);
                 }
             }
             Ok(Err(error)) => eprintln!("filesystem watch error: {error}"),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if last_reconcile.elapsed() < Duration::from_secs(2) {
-                    drain_writer_commands(&commands, &mut index);
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("filesystem watcher stopped"),
+        }
+        if process_writer_commands(
+            &commands,
+            &mut index,
+            &mut watcher,
+            &mut roots,
+            &mut watched,
+            &mut unwatched,
+        ) {
+            publish_watch_health(health, &watched, &unwatched);
+        }
+        // Timers run after every iteration, not only when the event queue is
+        // idle, so a busy directory cannot starve reconciliation or fallback.
+        if last_reconcile.elapsed() >= Duration::from_secs(2) {
+            last_reconcile = Instant::now();
+            // `flashfind roots remove` (and externally added roots) can change
+            // the database while the daemon is up. Reconcile the watched set
+            // without a restart.
+            let summaries = index.root_summaries()?;
+            let registered = summaries
+                .iter()
+                .map(|summary| summary.path.clone())
+                .collect::<HashSet<_>>();
+            let stale = roots
+                .iter()
+                .filter(|root| !registered.contains(*root))
+                .cloned()
+                .collect::<Vec<_>>();
+            for root in stale {
+                let _ = watcher.unwatch(&root);
+                roots.retain(|watched| watched != &root);
+                watched.remove(&root);
+                unwatched.remove(&root);
+                eprintln!("stopped watching removed root {}", root.display());
+            }
+            for summary in &summaries {
+                let root = summary.path.clone();
+                if roots.iter().any(|known| known == &root) || !root.is_dir() {
                     continue;
                 }
-                last_reconcile = Instant::now();
-                // `flashfind index <new-root>` and `flashfind roots remove` can
-                // run while the daemon is up. Reconcile the watched set with
-                // the database so both are picked up without a restart.
-                let summaries = index.root_summaries()?;
-                let registered = summaries
-                    .iter()
-                    .map(|summary| summary.path.clone())
-                    .collect::<Vec<_>>();
-                for root in roots
-                    .iter()
-                    .filter(|root| !registered.contains(root))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                {
-                    let _ = watcher.unwatch(&root);
-                    roots.retain(|watched| watched != &root);
-                    unwatched.retain(|watched| watched != &root);
-                    eprintln!("stopped watching removed root {}", root.display());
+                ensure_root_watched(
+                    &mut watcher,
+                    &root,
+                    &mut roots,
+                    &mut watched,
+                    &mut unwatched,
+                );
+                // Register the watch first, then scan so the scan closes any
+                // change window from a root added outside the IPC path.
+                match index.index_root(&root) {
+                    Ok(stats) => {
+                        eprintln!("added root {} ({} entries)", root.display(), stats.indexed);
+                        let _ = index.checkpoint();
+                    }
+                    Err(error) => eprintln!("could not add root {}: {error:#}", root.display()),
                 }
-                for summary in &summaries {
-                    let root = summary.path.clone();
-                    if roots.contains(&root) || !root.is_dir() {
+            }
+            if !unwatched.is_empty() && last_fallback.elapsed() >= UNWATCHED_RESCAN_INTERVAL {
+                last_fallback = Instant::now();
+                for root in unwatched.iter().cloned().collect::<Vec<_>>() {
+                    if !root.is_dir() {
                         continue;
                     }
                     match watcher.watch(&root, RecursiveMode::Recursive) {
-                        Ok(()) => watched_roots += 1,
+                        Ok(()) => {
+                            watched.insert(root.clone());
+                            unwatched.remove(&root);
+                            eprintln!("now watching {}", root.display());
+                            if let Err(error) = index.index_root(&root) {
+                                eprintln!("rescan failed for {}: {error:#}", root.display());
+                            }
+                        }
                         Err(error) => {
                             eprintln!(
-                                "could not watch {}: {error:#}; falling back to periodic rescans",
+                                "still cannot watch {}: {error:#}; rescanning instead",
                                 root.display()
                             );
-                            if !unwatched.contains(&root) {
-                                unwatched.push(root.clone());
+                            if let Err(error) = index.index_root(&root) {
+                                eprintln!("rescan failed for {}: {error:#}", root.display());
                             }
                         }
-                    }
-                    // A root registered by a concurrent `flashfind index`
-                    // already has entries and only needs a watch; rebuilding
-                    // it here would scan the whole tree a second time.
-                    if summary.entries == 0 {
-                        match index.index_root(&root) {
-                            Ok(stats) => {
-                                eprintln!(
-                                    "added root {} ({} entries)",
-                                    root.display(),
-                                    stats.indexed
-                                );
-                                let _ = index.checkpoint();
-                            }
-                            Err(error) => {
-                                eprintln!("could not add root {}: {error:#}", root.display())
-                            }
-                        }
-                    } else {
-                        eprintln!(
-                            "watching registered root {} ({} existing entries)",
-                            root.display(),
-                            summary.entries
-                        );
-                    }
-                    roots.push(root);
-                }
-                if !unwatched.is_empty() && last_fallback.elapsed() >= UNWATCHED_RESCAN_INTERVAL {
-                    last_fallback = Instant::now();
-                    let mut still = Vec::new();
-                    for root in unwatched {
-                        if !root.is_dir() {
-                            still.push(root);
-                            continue;
-                        }
-                        match watcher.watch(&root, RecursiveMode::Recursive) {
-                            Ok(()) => {
-                                watched_roots += 1;
-                                eprintln!("now watching {}", root.display());
-                                if let Err(error) = index.index_root(&root) {
-                                    eprintln!("rescan failed for {}: {error:#}", root.display());
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "still cannot watch {}: {error:#}; rescanning instead",
-                                    root.display()
-                                );
-                                if let Err(error) = index.index_root(&root) {
-                                    eprintln!("rescan failed for {}: {error:#}", root.display());
-                                }
-                                still.push(root);
-                            }
-                        }
-                    }
-                    unwatched = still;
-                }
-                {
-                    let mut state = health.lock().expect("watcher health lock poisoned");
-                    state.watched_roots = watched_roots;
-                    if unwatched.is_empty() {
-                        if state.state == "degraded" {
-                            state.state = "healthy".into();
-                            state.last_error = None;
-                        }
-                    } else if state.state == "healthy" || state.state == "degraded" {
-                        state.state = "degraded".into();
-                        state.last_error = Some(format!(
-                            "{} root(s) could not be watched; periodic rescan fallback active (Linux: check fs.inotify.max_user_watches)",
-                            unwatched.len()
-                        ));
                     }
                 }
-                drain_writer_commands(&commands, &mut index);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("filesystem watcher stopped"),
+            publish_watch_health(health, &watched, &unwatched);
         }
-        drain_writer_commands(&commands, &mut index);
     }
 }
 
@@ -495,7 +567,6 @@ pub(crate) fn apply_events(
         })
         .filter_map(Event::tracker)
         .collect::<HashSet<_>>();
-    let data_dir = index.database_path().parent().map(Path::to_path_buf);
     // (path, root, refreshes an entire directory subtree)
     let mut updates: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for event in events {
@@ -538,7 +609,7 @@ pub(crate) fn apply_events(
             // inside the watched root by default. Reacting to those writes
             // would re-enter the watcher on every refresh and quickly drown
             // out real filesystem events.
-            if data_dir.as_ref().is_some_and(|dir| path.starts_with(dir)) {
+            if index.is_internal_path(&path) {
                 continue;
             }
             let Some(root) = roots.iter().find(|root| path.starts_with(root)) else {
@@ -657,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_command_indexes_roots_and_replies() {
+    fn writer_command_watches_then_indexes_and_replies() {
         let root = watcher_test_root("writer-command-test");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("commanded.txt"), "x").unwrap();
@@ -671,7 +742,21 @@ mod tests {
                 reply: reply_sender,
             })
             .unwrap();
-        drain_writer_commands(&receiver, &mut index);
+        let mut watcher = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+        let mut roots = Vec::new();
+        let mut watched = HashSet::new();
+        let mut unwatched = HashSet::new();
+        assert!(process_writer_commands(
+            &receiver,
+            &mut index,
+            &mut watcher,
+            &mut roots,
+            &mut watched,
+            &mut unwatched
+        ));
+        assert!(watched.contains(&root));
+        assert!(unwatched.is_empty());
+        assert_eq!(roots, vec![root.clone()]);
         let stats = reply_receiver.recv().unwrap().unwrap();
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].path, root);
@@ -682,6 +767,47 @@ mod tests {
             .iter()
             .any(|result| result.path.ends_with("commanded.txt")));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_index_requests_are_rejected_while_one_is_active() {
+        let (handle, _receiver) = writer_channel();
+        let _held = handle.index_gate.lock().unwrap();
+        let error = handle.index_roots(vec![PathBuf::from("/tmp")]).unwrap_err();
+        assert!(error.to_string().contains("already running"));
+    }
+
+    #[test]
+    fn watch_health_tracks_counts_and_degraded_fallback() {
+        let health = Arc::new(Mutex::new(WatcherHealth {
+            state: "initializing".into(),
+            ..WatcherHealth::default()
+        }));
+        let mut watched = HashSet::new();
+        watched.insert(PathBuf::from("/a"));
+        watched.insert(PathBuf::from("/b"));
+        let mut unwatched = HashSet::new();
+        publish_watch_health(&health, &watched, &unwatched);
+        {
+            let state = health.lock().unwrap();
+            assert_eq!(state.state, "healthy");
+            assert_eq!(state.watched_roots, 2);
+            assert!(state.last_error.is_none());
+        }
+        watched.remove(&PathBuf::from("/a"));
+        unwatched.insert(PathBuf::from("/c"));
+        publish_watch_health(&health, &watched, &unwatched);
+        {
+            let state = health.lock().unwrap();
+            assert_eq!(state.state, "degraded");
+            assert_eq!(state.watched_roots, 1);
+            assert!(state.last_error.as_deref().unwrap().contains("1 root"));
+        }
+        unwatched.clear();
+        publish_watch_health(&health, &watched, &unwatched);
+        let state = health.lock().unwrap();
+        assert_eq!(state.state, "healthy");
+        assert!(state.last_error.is_none());
     }
 
     #[test]

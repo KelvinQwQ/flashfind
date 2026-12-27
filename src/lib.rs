@@ -41,14 +41,22 @@ pub fn ensure_data_dir() -> Result<PathBuf> {
 
 /// Creates `dir` if needed and restricts it to the current user.
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("could not create data directory {}", dir.display()))?;
     #[cfg(unix)]
     {
+        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::fs::PermissionsExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .with_context(|| format!("could not create data directory {}", dir.display()))?;
+        // Tighten directories created by older versions as well.
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("could not restrict permissions on {}", dir.display()))?;
     }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)
+        .with_context(|| format!("could not create data directory {}", dir.display()))?;
     Ok(())
 }
 

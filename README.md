@@ -195,7 +195,7 @@ flashfind trash restore [id]
 flashfind trash purge
 ```
 
-TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。daemon 运行时，`flashfind index` 通过 IPC 在唯一的 writer 线程中重建 root（避免与监听写入并发），随后最多约 2 秒内建立监听；`flashfind roots remove <目录>` 后同样在约 2 秒内停止监听。`rename` 会拒绝覆盖已存在的目标路径，避免静默丢失目标文件。若希望登录时服务已就绪，可由系统登录项启动：
+TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。daemon 运行时，`flashfind index` 通过 IPC 在唯一的 writer 线程中重建 root（新 root 会先建立监听再扫描，避免监听空窗；同一时刻只接受一个索引请求，重复请求会报错返回）；`flashfind roots remove <目录>` 后同样在约 2 秒内停止监听。`rename` 会拒绝覆盖已存在的目标路径，避免静默丢失目标文件。若希望登录时服务已就绪，可由系统登录项启动：
 
 - **Linux systemd user unit**：`ExecStart=/绝对路径/flashfind daemon run`，执行 `systemctl --user enable --now flashfind`。
 - **macOS LaunchAgent**：启动命令为 `/绝对路径/flashfind daemon run`。

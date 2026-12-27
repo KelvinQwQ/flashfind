@@ -66,11 +66,13 @@ A few invariants keep the split from decaying:
 - Directory events refresh only the affected subtree.
 - Kernel overflow or user-space queue pressure causes a full root recovery, not silent event loss.
 - If a native watch cannot be established (for example inotify watch exhaustion), the daemon enters `degraded`, retries the watch, and rescans that root every 60 seconds instead of failing.
-- `flashfind index` runs on the daemon's single writer thread when a compatible daemon is active; a root already populated by another client is watched without a duplicate rebuild.
-- The daemon holds an exclusive lock on `daemon.lock`, so concurrent starts cannot create two writers for one data directory.
+- `flashfind index` runs on the daemon's single writer thread when a compatible daemon is active. A new root gets its native watch before the scan starts, closing the scan/watch gap; only one index request runs at a time, and a concurrent request is rejected instead of blocking another IPC worker.
+- The daemon holds an exclusive lock on `daemon.lock` and refuses to start while any endpoint is already listening, so concurrent or pre-upgrade daemons cannot share one data directory.
+- Reconciliation and degraded-watch fallback timers are checked after every event-loop pass, so a busy event stream cannot starve them.
 - The daemon data directory (`0700`) and its endpoint/token/PID/log/lock files (`0600`) are private to the current user. Requests larger than 64 KiB are rejected.
 - Non-UTF-8 paths are skipped during indexing rather than stored as lossy aliases.
-- Schema v2 stores NFC-normalized, lowercased names so macOS NFD filenames match NFC queries.
+- Schema v3 stores NFC-normalized, lowercased names so macOS NFD filenames match NFC queries, and removes stale lossy U+FFFD aliases whose paths no longer exist.
+- Stored root paths keep the user-chosen spelling (no Windows `\\?\` prefix or macOS `/private` rewrite); physical canonical paths are used only for overlap detection.
 - Search results rank exact names over prefix matches over inner substrings; AND queries sum term quality. Ranking uses a fixed candidate window so pagination slices one deterministic order.
 - Trash journal updates take an advisory file lock (CLI and daemon safe), use a unique temporary file with `sync_all`, and preserve symlinks when moving across filesystems.
 - The daemon data directory is excluded from watcher updates and default-root traversal.

@@ -10,7 +10,7 @@ use super::search::fold;
 /// Bump this whenever `initialize` or a migration changes the layout, and add
 /// a matching step below. Stamping the version lets an already-current index
 /// skip the shape inspection on every open.
-pub(super) const SCHEMA_VERSION: i64 = 2;
+pub(super) const SCHEMA_VERSION: i64 = 3;
 
 /// Creates the schema when absent, then applies pending migrations.
 ///
@@ -65,6 +65,11 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
     if version < 2 {
         normalize_folded_names(connection)?;
         connection.pragma_update(None, "user_version", 2)?;
+        version = 2;
+    }
+    if version < 3 {
+        remove_lossy_aliases(connection)?;
+        connection.pragma_update(None, "user_version", 3)?;
     }
     Ok(())
 }
@@ -97,6 +102,59 @@ fn normalize_folded_names(connection: &mut Connection) -> Result<()> {
                 update.execute(rusqlite::params![folded, id])?;
             }
         }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Deletes legacy lossy placeholder rows (U+FFFD) whose stored path no longer
+/// exists on disk. Older builds mapped non-UTF-8 names to `�`, which could
+/// surface stale aliases or target a different real file during delete/rename.
+/// Existing literal U+FFFD files and accessible roots are kept.
+fn remove_lossy_aliases(connection: &mut Connection) -> Result<()> {
+    const REPLACEMENT: &str = "\u{FFFD}";
+    let files = {
+        let mut statement = connection.prepare(
+            "SELECT id, path FROM files
+             WHERE instr(path, ?1) > 0 OR instr(name, ?1) > 0",
+        )?;
+        let rows = statement
+            .query_map([REPLACEMENT], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let obsolete_files = files
+        .into_iter()
+        .filter(|(_, path)| std::fs::symlink_metadata(path).is_err())
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    let roots = {
+        let mut statement =
+            connection.prepare("SELECT root FROM roots WHERE instr(root, ?1) > 0")?;
+        let rows = statement
+            .query_map([REPLACEMENT], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let obsolete_roots = roots
+        .into_iter()
+        .filter(|root| !std::path::Path::new(root).is_dir())
+        .collect::<Vec<_>>();
+    if obsolete_files.is_empty() && obsolete_roots.is_empty() {
+        return Ok(());
+    }
+    let transaction = connection.transaction()?;
+    {
+        let mut delete_file = transaction.prepare("DELETE FROM files WHERE id = ?1")?;
+        for id in obsolete_files {
+            delete_file.execute([id])?;
+        }
+    }
+    for root in obsolete_roots {
+        transaction.execute("DELETE FROM files WHERE root = ?1", [&root])?;
+        transaction.execute("DELETE FROM roots WHERE root = ?1", [&root])?;
     }
     transaction.commit()?;
     Ok(())

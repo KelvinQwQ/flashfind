@@ -145,9 +145,18 @@ impl TrashBin {
         let mut remaining = Vec::new();
         for entry in entries {
             let stored = self.files_dir().join(&entry.id);
-            if fs::symlink_metadata(&stored).is_err() {
-                // The stored copy is already gone; there is nothing to purge.
-                continue;
+            match fs::symlink_metadata(&stored) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // The stored copy is already gone; there is nothing to purge.
+                    continue;
+                }
+                Err(_) => {
+                    // Permission or I/O errors must not drop the only record of
+                    // content that still exists in the trash.
+                    remaining.push(entry);
+                    continue;
+                }
+                Ok(_) => {}
             }
             match crate::platform::delete_path(&stored) {
                 Ok(()) => removed += 1,

@@ -618,6 +618,97 @@ fn relevance_orders_exact_then_prefix_then_substring() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn index_root_preserves_symlink_spelling_and_rejects_alias_overlap() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "flashfind-symlink-root-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let real = base.join("real-root");
+    let link = base.join("link-root");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("symlink-needle.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&link).unwrap();
+    let results = index.search("symlink-needle", 10).unwrap();
+    assert!(results.iter().any(|result| result.path.starts_with(&link)));
+    assert!(results.iter().all(|result| !result.path.starts_with(&real)));
+    // The same physical directory through its real spelling is an overlap.
+    assert!(index.index_root(&real).is_err());
+    // Removing via the other spelling finds the stored symlink root.
+    assert!(index.remove_root(&real).unwrap());
+    assert!(index.root_summaries().unwrap().is_empty());
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn prepare_root_cleans_dot_segments_without_losing_the_root() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-clean-root-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(root.join("child")).unwrap();
+    let index = Index::open(":memory:").unwrap();
+    let resolved = index.prepare_root(root.join("child/..")).unwrap();
+    assert_eq!(resolved, root);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn schema_v3_removes_missing_lossy_aliases_but_keeps_real_names() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work = std::env::temp_dir().join(format!(
+        "flashfind-lossy-migration-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let files = work.join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("genuine-\u{FFFD}.txt"), "x").unwrap();
+    fs::write(files.join("normal.txt"), "x").unwrap();
+    let database = work.join("index.sqlite3");
+    {
+        let mut index = Index::open(&database).unwrap();
+        index.index_root(&files).unwrap();
+    }
+    {
+        let connection = Connection::open(&database).unwrap();
+        let root: String = connection
+            .query_row("SELECT root FROM roots LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let alias = files.join("ghost-\u{FFFD}.txt");
+        connection
+            .execute(
+                "INSERT INTO files(path, name, name_folded, kind, size, modified, root)
+                 VALUES (?1, ?2, ?3, 'file', 1, NULL, ?4)",
+                params![
+                    alias.to_string_lossy(),
+                    "ghost-\u{FFFD}.txt",
+                    "ghost-\u{FFFD}.txt",
+                    root
+                ],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let index = Index::open(&database).unwrap();
+    assert!(index.search("ghost", 10).unwrap().is_empty());
+    assert_eq!(index.search("genuine", 10).unwrap().len(), 1);
+    let _ = fs::remove_dir_all(work);
+}
+
 #[test]
 fn unicode_names_match_across_nfc_and_nfd() {
     assert_eq!(fold("Cafe\u{301}"), fold("CAFÉ"));

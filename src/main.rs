@@ -98,8 +98,14 @@ fn run_index(roots: Vec<PathBuf>) -> Result<()> {
             Ok(Response::Status {
                 protocol, version, ..
             }) if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") => {
+                // The daemon resolves relative paths against its own working
+                // directory, so resolve them in the caller's directory first.
+                let request_roots = roots
+                    .iter()
+                    .map(|root| absolute_root_argument(root))
+                    .collect::<Result<Vec<_>>>()?;
                 let response = send_request(Request::Index {
-                    roots: roots.iter().cloned().map(path_text).collect(),
+                    roots: request_roots,
                 })?;
                 match response {
                     Response::Indexed(stats) => {
@@ -174,6 +180,17 @@ fn run_search(query: String, limit: usize, offset: usize, json: bool, sort: Sort
 
 fn path_text(path: PathBuf) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn absolute_root_argument(root: &std::path::Path) -> Result<String> {
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    absolute.to_str().map(str::to_owned).ok_or_else(|| {
+        anyhow::anyhow!("index root path is not valid UTF-8: {}", absolute.display())
+    })
 }
 
 /// Runs one filesystem request through the daemon so CLI side effects share the
@@ -261,4 +278,25 @@ fn run_maintenance(action: MaintenanceAction) -> Result<()> {
     };
     print_database_stats(&stats);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn index_arguments_are_absolutized_before_ipc() {
+        let relative = Path::new("some-relative-root");
+        let resolved = absolute_root_argument(relative).unwrap();
+        assert_eq!(
+            PathBuf::from(&resolved),
+            std::env::current_dir().unwrap().join(relative)
+        );
+        let absolute = std::env::temp_dir();
+        assert_eq!(
+            absolute_root_argument(&absolute).unwrap(),
+            absolute.to_str().unwrap()
+        );
+    }
 }

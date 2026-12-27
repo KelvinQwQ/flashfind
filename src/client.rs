@@ -10,7 +10,8 @@ use flashfind::protocol::{Request, Response, WireRequest};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::paths::{DAEMON_ENDPOINT_NAME, IPC_TOKEN_NAME};
 
@@ -55,12 +56,8 @@ pub(crate) fn ipc_token() -> Result<String> {
     let directory = flashfind::ensure_data_dir()?;
     let path = directory.join(IPC_TOKEN_NAME);
     if let Ok(token) = fs::read_to_string(&path) {
-        if !token.is_empty() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
+        if token_is_complete(&token) {
+            restrict_token_permissions(&path);
             return Ok(token);
         }
     }
@@ -71,33 +68,66 @@ pub(crate) fn ipc_token() -> Result<String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(&path) {
-        Ok(mut file) => {
-            file.write_all(token.as_bytes())?;
-            file.sync_all()?;
-            Ok(token)
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = directory.join(format!("ipc.token.tmp.{}.{nonce}", std::process::id()));
+    let write = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options
+            .open(&temporary)
+            .with_context(|| format!("could not write {}", temporary.display()))?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    // Publish the complete token without overwriting a concurrent creator.
+    let published = fs::hard_link(&temporary, &path);
+    let _ = fs::remove_file(&temporary);
+    match published {
+        Ok(()) => Ok(token),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Another process created the token between our read and create.
             for _ in 0..50 {
                 if let Ok(existing) = fs::read_to_string(&path) {
-                    if !existing.is_empty() {
+                    if token_is_complete(&existing) {
+                        restrict_token_permissions(&path);
                         return Ok(existing);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            bail!("IPC token file exists but is empty: {}", path.display())
+            bail!(
+                "IPC token file is incomplete or invalid: {}",
+                path.display()
+            )
         }
         Err(error) => Err(error).with_context(|| format!("could not create {}", path.display())),
     }
+}
+
+fn token_is_complete(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn restrict_token_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Cheap liveness probe: can a TCP connection be established?
@@ -105,4 +135,18 @@ pub(crate) fn daemon_is_listening() -> bool {
     daemon_endpoint().ok().is_some_and(|endpoint| {
         TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_must_be_64_hex_characters() {
+        assert!(token_is_complete(&"ab".repeat(32)));
+        assert!(!token_is_complete(""));
+        assert!(!token_is_complete(&"ab".repeat(31)));
+        assert!(!token_is_complete(&format!("{}zz", "a".repeat(62))));
+        assert!(!token_is_complete(&format!("{} ", "a".repeat(63))));
+    }
 }
