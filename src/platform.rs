@@ -2,8 +2,56 @@
 
 use anyhow::{Context, Result};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
+
+/// Renames `from` to `to` without replacing an existing destination.
+///
+/// On Linux this uses `renameat2(RENAME_NOREPLACE)` so the existence check is
+/// atomic; other platforms keep the best available standard-library behavior.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from_bytes = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let to_bytes = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: both paths are valid NUL-terminated C strings for the
+        // duration of the syscall.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from_bytes.as_ptr(),
+                libc::AT_FDCWD,
+                to_bytes.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // Ancient kernels or filesystems without RENAME_NOREPLACE fall back
+        // to the old check-then-rename behavior instead of breaking renames.
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL)
+        ) {
+            return Err(error);
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    fs::rename(from, to)
+}
 
 pub fn delete_path(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -63,5 +111,33 @@ mod tests {
             Path::new("/home/think")
         );
         assert!(containing_directory(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn rename_noreplace_preserves_an_existing_destination() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flashfind-rename-noreplace-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.txt");
+        let destination = dir.join("destination.txt");
+        fs::write(&source, "source").unwrap();
+        fs::write(&destination, "keep").unwrap();
+
+        let error = rename_noreplace(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&source).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "keep");
+
+        fs::remove_file(&destination).unwrap();
+        rename_noreplace(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "source");
+        let _ = fs::remove_dir_all(dir);
     }
 }

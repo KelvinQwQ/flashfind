@@ -440,6 +440,64 @@ def test_large_rename(binary: pathlib.Path, iterations: int) -> str:
     return f"5,000-file rename x{iterations}: median {ordered[len(ordered)//2]:.2f} ms, max {max(samples):.2f} ms"
 
 
+def test_security_hardening(binary: pathlib.Path) -> str:
+    s = Sandbox.create(binary, "security")
+    try:
+        data = s.data / "flashfind"
+        data.mkdir(parents=True, exist_ok=True)
+        token_target = s.work / "token-target"
+        token_target.write_text("do-not-touch")
+        os.chmod(token_target, 0o640)
+        (data / "ipc.token").symlink_to(token_target)
+        rejected = subprocess.run(
+            [str(binary), "search", "needle"],
+            env=s.env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        assert rejected.returncode != 0, rejected
+        assert "exited during startup" in rejected.stderr, rejected.stderr
+        assert token_target.read_text() == "do-not-touch"
+        assert (os.stat(token_target).st_mode & 0o777) == 0o640
+        assert (data / "ipc.token").is_symlink()
+        (data / "ipc.token").unlink()
+
+        s.start()
+        evil = "/tmp/evil\x1b[2Jname"
+        renamed = subprocess.run(
+            [str(binary), "rename", evil, "/tmp/other\x1b[31m"],
+            env=s.env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert renamed.returncode != 0, renamed
+        assert "\x1b" not in renamed.stderr, repr(renamed.stderr)
+        assert "\\u{1b}[2Jname" in renamed.stderr, repr(renamed.stderr)
+
+        deep = subprocess.run(
+            [str(binary), "search", "(" * 500 + "needle" + ")" * 500],
+            env=s.env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert deep.returncode != 0 and "nesting is too deep" in deep.stderr, deep.stderr
+        too_many = subprocess.run(
+            [str(binary), "search", " ".join(f"term{index}" for index in range(200))],
+            env=s.env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert too_many.returncode != 0 and "too many terms" in too_many.stderr, too_many.stderr
+        assert "daemon: running" in s.run("daemon", "status", capture=True).stdout
+        return "symlinked token rejected, CLI errors escaped, query depth/term bounds enforced"
+    finally:
+        s.cleanup()
+
+
 def test_concurrent_open(binary: pathlib.Path) -> str:
     s = Sandbox.create(binary, "concurrent-open")
     try:
@@ -493,6 +551,7 @@ def main() -> int:
         test_index_and_ipc_hardening,
         test_stale_state,
         test_burst_consistency,
+        test_security_hardening,
     ]
     if not args.quick:
         tests.append(lambda current: test_large_rename(current, 10))

@@ -5,7 +5,6 @@ use flashfind::ensure_data_dir;
 use flashfind::protocol::{Request, Response, WatcherHealth, IPC_PROTOCOL_VERSION};
 use serde::Serialize;
 use std::fs;
-use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -34,7 +33,7 @@ pub(crate) struct DaemonInstanceLock {
 pub(crate) fn acquire_daemon_lock() -> Result<DaemonInstanceLock> {
     let directory = ensure_data_dir()?;
     let path = directory.join("daemon.lock");
-    let file = open_private_file(&path, false)?;
+    let file = flashfind::open_private_file(&path, false)?;
     if let Err(error) = file.try_lock() {
         bail!(
             "another FlashFind daemon is already running for {} ({error})",
@@ -44,30 +43,8 @@ pub(crate) fn acquire_daemon_lock() -> Result<DaemonInstanceLock> {
     Ok(DaemonInstanceLock { _file: file })
 }
 
-fn open_private_file(path: &Path, truncate: bool) -> Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    if truncate {
-        options.truncate(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("could not open {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
-}
-
 fn write_private(path: &Path, contents: &str) -> Result<()> {
-    let mut file = open_private_file(path, true)?;
+    let mut file = flashfind::open_private_file(path, true)?;
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     Ok(())
@@ -291,22 +268,14 @@ pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {
     let directory = ensure_data_dir()?;
     let log_path = directory.join(DAEMON_LOG_NAME);
     rotate_daemon_log(&log_path)?;
-    let mut log_options = OpenOptions::new();
-    log_options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        log_options.mode(0o600);
-    }
-    let log = log_options
-        .open(&log_path)
+    let log = flashfind::open_private_file_append(&log_path)
         .with_context(|| format!("could not open daemon log {}", log_path.display()))?;
     let mut command = ProcessCommand::new(executable);
     command.arg("daemon").arg("run");
     for root in roots {
         command.arg("--root").arg(root);
     }
-    command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -314,6 +283,12 @@ pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {
         .context("could not start background daemon")?;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!(
+                "FlashFind daemon exited during startup ({status}); inspect {}",
+                log_path.display()
+            );
+        }
         thread::sleep(Duration::from_millis(80));
         if let Ok((protocol, version, watcher)) = daemon_status_response() {
             if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") {
@@ -377,7 +352,9 @@ pub(crate) fn rotate_daemon_log(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn rotate_log_if_oversized(path: &Path, max_bytes: u64) -> Result<()> {
-    if fs::metadata(path).is_ok_and(|metadata| metadata.len() >= max_bytes) {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() >= max_bytes)
+    {
         let previous = path.with_extension("log.1");
         let _ = fs::remove_file(&previous);
         fs::rename(path, previous)?;
@@ -387,8 +364,8 @@ pub(crate) fn rotate_log_if_oversized(path: &Path, max_bytes: u64) -> Result<()>
 
 pub(crate) fn print_daemon_log(lines: usize, follow: bool) -> Result<()> {
     let path = daemon_log_path()?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+    let mut file = match flashfind::open_private_file_read(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             println!(
                 "no daemon log yet: {}",
@@ -396,8 +373,17 @@ pub(crate) fn print_daemon_log(lines: usize, follow: bool) -> Result<()> {
             );
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
     };
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(DAEMON_LOG_MAX_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let contents = String::from_utf8_lossy(&bytes);
     let lines = lines.max(1);
     let output = contents.lines().rev().take(lines).collect::<Vec<_>>();
@@ -407,7 +393,7 @@ pub(crate) fn print_daemon_log(lines: usize, follow: bool) -> Result<()> {
     if !follow {
         return Ok(());
     }
-    let mut offset = bytes.len() as u64;
+    let mut offset = length;
     let mut pending = Vec::new();
     loop {
         thread::sleep(Duration::from_millis(250));
@@ -424,8 +410,8 @@ fn emit_appended_log(
     pending: &mut Vec<u8>,
     writer: &mut impl Write,
 ) -> Result<()> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let mut file = match flashfind::open_private_file_read(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // Daemon restart/rotation can briefly remove the log path; replay
             // the replacement file from the start once it appears.
@@ -433,9 +419,11 @@ fn emit_appended_log(
             pending.clear();
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
     };
-    let length = metadata.len();
+    let length = file.metadata()?.len();
     if length < *offset {
         // Daemon restarted and rotated/truncated the log.
         *offset = 0;
@@ -444,15 +432,6 @@ fn emit_appended_log(
     if length == *offset {
         return Ok(());
     }
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            *offset = 0;
-            pending.clear();
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
     file.seek(SeekFrom::Start(*offset))?;
     let mut appended = Vec::new();
     file.read_to_end(&mut appended)?;
@@ -516,6 +495,7 @@ fn decode_utf8_incremental(pending: &mut Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_path(label: &str) -> PathBuf {

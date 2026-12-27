@@ -133,6 +133,18 @@ fn lowercase_char(character: char) -> char {
     character.to_lowercase().next().unwrap_or(character)
 }
 
+fn fold_highlight_literals(literals: &[Vec<char>]) -> Vec<Vec<char>> {
+    literals
+        .iter()
+        .map(|literal| {
+            literal
+                .iter()
+                .map(|&character| lowercase_char(character))
+                .collect()
+        })
+        .collect()
+}
+
 fn highlighted_spans(value: &str, literals: &[Vec<char>], selected: bool) -> Vec<Span<'static>> {
     let characters = value.chars().collect::<Vec<_>>();
     if characters.is_empty() {
@@ -142,17 +154,8 @@ fn highlighted_spans(value: &str, literals: &[Vec<char>], selected: bool) -> Vec
         .iter()
         .map(|&character| lowercase_char(character))
         .collect::<Vec<_>>();
-    let folded_literals = literals
-        .iter()
-        .map(|literal| {
-            literal
-                .iter()
-                .map(|&character| lowercase_char(character))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
     let mut mask = vec![false; characters.len()];
-    for literal in &folded_literals {
+    for literal in literals {
         if literal.is_empty() || literal.len() > folded_value.len() {
             continue;
         }
@@ -338,7 +341,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
             result_area,
         );
     } else {
-        let highlights = highlight_literals(&app.query);
+        let highlights = fold_highlight_literals(&highlight_literals(&app.query));
         let columns = ResultColumns::for_width(result_area.width.saturating_sub(2) as usize);
         let selected = app.selected.min(app.results.len() - 1);
         let visible_rows = result_area.height.saturating_sub(2).max(1) as usize;
@@ -369,15 +372,17 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
     let status_text = sanitize_terminal(&app.status);
     let width = chunks[2].width as usize;
     let status_line = prefix_ellipsis(&format!(" {status_text}"), width);
-    let status = if width >= 64 {
+    let status = if width >= 32 {
         let hints = match app.mode {
             Mode::Search if width >= 115 => {
                 "↑↓ 选择 · ↵ 打开 · F2 改名 · Del 删除 · Ctrl-Z 撤销 · Ctrl-S 排序 · Ctrl-U 清空 · Ctrl-W 删词 · Home/End · Esc 退出"
             }
-            Mode::Search => {
+            Mode::Search if width >= 64 => {
                 "↑↓ 选择 · ↵ 打开 · F2 改名 · Del 删除 · Ctrl-Z 撤销 · Esc 退出"
             }
-            Mode::Rename => "↵ 确认 · Esc 取消 · Ctrl-U 清空 · Backspace 删字",
+            Mode::Search => "Enter打开 F2改名 Del删 Esc退出",
+            Mode::Rename if width >= 64 => "↵ 确认 · Esc 取消 · Ctrl-U 清空 · Backspace 删字",
+            Mode::Rename => "↵确认 Esc取消 Ctrl-U清空",
             Mode::ConfirmDelete => "y/回车 确认 · 其他键取消",
         };
         format!(
@@ -397,6 +402,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame, app: &App) {
             .or_else(|| app.selected_path())
             .unwrap_or_default();
         let path = sanitize_terminal(&path);
+        let path = middle_ellipsis(&path, dialog_area.width.saturating_sub(2) as usize);
         frame.render_widget(Clear, dialog_area);
         frame.render_widget(
             Paragraph::new(format!(
@@ -533,10 +539,10 @@ mod tests {
 
     #[test]
     fn highlights_case_insensitively_and_skips_literals_longer_than_value() {
-        let literals = vec![
+        let literals = fold_highlight_literals(&[
             "REPORT".chars().collect::<Vec<_>>(),
             "much-longer-than-value".chars().collect::<Vec<_>>(),
-        ];
+        ]);
         let spans = highlighted_spans("Report.PDF", &literals, false);
         assert_eq!(
             spans
@@ -587,5 +593,48 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
         }
+    }
+
+    fn draw_text(app: &App, width: u16, height: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn narrow_terminals_keep_a_compact_key_hint_visible() {
+        let app = App::new();
+        let rendered = draw_text(&app, 40, 12).replace(' ', "");
+        assert!(rendered.contains("Enter打开"), "{rendered}");
+        assert!(rendered.contains("F2改名"), "{rendered}");
+        assert!(rendered.contains("Esc退出"), "{rendered}");
+    }
+
+    #[test]
+    fn delete_dialog_keeps_prompt_and_path_ends_for_long_paths() {
+        let mut app = App::new();
+        app.query = "q".into();
+        let path = format!("/tmp/{}/very-long-target-suffix.txt", "segment".repeat(60));
+        app.confirm_delete_path = Some(path);
+        app.mode = Mode::ConfirmDelete;
+        let rendered = draw_text(&app, 70, 16).replace(' ', "");
+        assert!(rendered.contains("删除确认"), "{rendered}");
+        assert!(
+            rendered.contains("very-long-target-suffix.txt"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("按y或Enter确认；其他键取消"),
+            "{rendered}"
+        );
+        assert!(rendered.contains('…'), "{rendered}");
     }
 }

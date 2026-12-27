@@ -196,12 +196,24 @@ impl Index {
         let mut delete = transaction.prepare_cached(DELETE_EXACT_PATH_SQL)?;
         remove_exact_path(&mut delete, &path_text_value)?;
         drop(delete);
-        if path.exists() && !is_excluded(overrides.as_ref(), &path) {
-            let mut insert = transaction.prepare_cached(INSERT_SQL)?;
-            if let Err(error) = insert_path(&mut insert, &path, &root) {
-                if !is_skippable_filesystem_error(&error) {
-                    return Err(error.context(format!("could not refresh {}", path.display())));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !is_excluded(overrides.as_ref(), &path, metadata.is_dir()) {
+                    let mut insert = transaction.prepare_cached(INSERT_SQL)?;
+                    if let Err(error) =
+                        insert_path_with_metadata(&mut insert, &path, &root, &metadata)
+                    {
+                        if !is_skippable_filesystem_error(&error) {
+                            return Err(
+                                error.context(format!("could not refresh {}", path.display()))
+                            );
+                        }
+                    }
                 }
+            }
+            Err(error) if is_missing_or_inaccessible(&error) => {}
+            Err(error) => {
+                return Err(error).context(format!("could not refresh {}", path.display()))
             }
         }
         transaction.commit()?;
@@ -228,11 +240,23 @@ impl Index {
                 continue;
             };
             remove_exact_path(&mut delete, &path_text_value)?;
-            if path.exists() && !is_excluded(overrides.as_ref(), &path) {
-                if let Err(error) = insert_path(&mut insert, &path, &root) {
-                    if !is_skippable_filesystem_error(&error) {
-                        return Err(error.context(format!("could not refresh {}", path.display())));
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if !is_excluded(overrides.as_ref(), &path, metadata.is_dir()) {
+                        if let Err(error) =
+                            insert_path_with_metadata(&mut insert, &path, &root, &metadata)
+                        {
+                            if !is_skippable_filesystem_error(&error) {
+                                return Err(
+                                    error.context(format!("could not refresh {}", path.display()))
+                                );
+                            }
+                        }
                     }
+                }
+                Err(error) if is_missing_or_inaccessible(&error) => {}
+                Err(error) => {
+                    return Err(error).context(format!("could not refresh {}", path.display()))
                 }
             }
         }
@@ -261,7 +285,8 @@ impl Index {
             return Ok(IndexStats::default());
         };
         let overrides = self.overrides_for(&root_path)?;
-        if !path.is_dir() || is_excluded(overrides.as_ref(), &path) {
+        let is_dir = path.is_dir();
+        if !is_dir || is_excluded(overrides.as_ref(), &path, is_dir) {
             let transaction = self.connection.transaction()?;
             remove_subtree(&transaction, &path_text)?;
             transaction.commit()?;
@@ -350,8 +375,15 @@ impl Index {
     }
 }
 
-fn is_excluded(overrides: Option<&Override>, path: &Path) -> bool {
-    overrides.is_some_and(|overrides| overrides.matched(path, path.is_dir()).is_ignore())
+fn is_excluded(overrides: Option<&Override>, path: &Path, is_dir: bool) -> bool {
+    overrides.is_some_and(|overrides| overrides.matched(path, is_dir).is_ignore())
+}
+
+fn is_missing_or_inaccessible(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    )
 }
 
 fn is_skippable_filesystem_error(error: &anyhow::Error) -> bool {
@@ -403,19 +435,28 @@ fn insert_path(
     path: &Path,
     root: &str,
 ) -> Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    insert_path_with_metadata(statement, path, root, &metadata)
+}
+
+fn insert_path_with_metadata(
+    statement: &mut rusqlite::CachedStatement<'_>,
+    path: &Path,
+    root: &str,
+    metadata: &fs::Metadata,
+) -> Result<bool> {
     // Paths outside valid UTF-8 cannot cross the JSON/text wire format. Skip
     // them rather than storing a lossy `�` alias that could collide with a
     // real file or send destructive operations to the wrong path.
     let Some(path_text_value) = path.to_str() else {
         return Ok(false);
     };
-    let metadata = fs::symlink_metadata(path)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path_text_value)
         .to_owned();
-    let kind = Kind::from_metadata(&metadata);
+    let kind = Kind::from_metadata(metadata);
     let modified = metadata.modified().ok().and_then(unix_seconds);
     statement.execute(params![
         path_text_value,

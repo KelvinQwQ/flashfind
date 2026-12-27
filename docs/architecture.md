@@ -76,16 +76,17 @@ A few invariants keep the split from decaying:
 - Startup also scans and registers roots that are watched but not yet in the `roots` table (the default home directory or explicit `--root` arguments), watching them before scanning so no change falls through the gap.
 - `flashfind index` and `flashfind roots remove` run on the daemon's single writer thread when a compatible daemon is active. A new root gets its native watch before the scan starts, closing the scan/watch gap; only one writer command runs at a time, and a concurrent request is rejected instead of blocking another IPC worker. Root removal unwatches immediately.
 - The daemon holds an exclusive lock on `daemon.lock` and refuses to start while any endpoint is already listening, so concurrent or pre-upgrade daemons cannot share one data directory.
-- Reconciliation and degraded-watch fallback timers are checked after every event-loop pass, so a busy event stream cannot starve them.
-- The daemon data directory (`0700`) and its endpoint/token/PID/log/lock files (`0600`) are private to the current user. Requests larger than 64 KiB are rejected.
-- The accept loop blocks instead of polling; an authenticated shutdown wakes it through a loopback connection. Four bounded IPC workers serve requests with `TCP_NODELAY`, so one long index operation does not starve searches.
-- IPC tokens are compared without early exit. Malformed JSON receives a typed protocol error, and every request line is bounded before parsing.
-- Opening an up-to-date index skips DDL/trigger setup, and WAL mode is only rewritten when the database is not already in WAL. Batched file refreshes reuse cached prepared DELETE statements.
+- Reconciliation and degraded-watch fallback timers are checked after every event-loop pass, so a busy event stream cannot starve them. Root reconciliation checks SQLite `data_version` every 2 seconds and only re-aggregates `files` when roots change or every 30 seconds as a safety pass.
+- Batch watcher events are deduplicated with a position map and pruned against an ancestor subtree set instead of quadratic scans; incremental refresh stats each path once and reuses that metadata for exclusion checks.
+- The daemon data directory (`0700`, non-symlink, current-user owned) and its endpoint/token/PID/log/lock files (`0600`, opened with `O_NOFOLLOW | O_CLOEXEC`) are private to the current user. Requests larger than 64 KiB are rejected.
+- The accept loop blocks instead of polling; an authenticated shutdown wakes it through a loopback connection. Four bounded IPC workers serve requests with `TCP_NODELAY`, and excess connections are shed rather than blocking accept. Pre-auth request reads have a 2-second timeout; index requests are capped at 64 roots and 4 KiB per root path.
+- IPC tokens are compared without early exit. Malformed JSON receives a typed protocol error, and every request line is bounded before parsing. Query expressions are limited to 128 terms and 64 nesting levels.
+- Opening an up-to-date index skips DDL/trigger setup, and WAL mode is only rewritten when the database is not already in WAL. Batched file refreshes reuse cached prepared DELETE statements and search queries fetch `name_folded` once per candidate.
 - Non-UTF-8 paths are skipped during indexing rather than stored as lossy aliases.
 - Schema v3 stores NFC-normalized, lowercased names so macOS NFD filenames match NFC queries, and removes stale lossy U+FFFD aliases whose paths no longer exist.
 - Stored root paths keep the user-chosen spelling (no Windows `\\?\` prefix or macOS `/private` rewrite); physical canonical paths are used only for overlap detection. Relative path operands are normalized lexically against the calling process's current directory before crossing IPC.
 - Search results rank exact names over prefix matches over inner substrings; AND queries sum term quality. Ranking uses a fixed candidate window so pagination slices one deterministic order.
-- Trash journal updates take an advisory file lock (CLI and daemon safe), use a unique temporary file with `sync_all`, and preserve symlinks when moving across filesystems.
+- Trash journal updates take an advisory file lock (CLI and daemon safe), use a unique temporary file with `sync_all`, and preserve symlinks when moving across filesystems. Journals are capped at 16 MiB; moves and restore use `renameat2(RENAME_NOREPLACE)` on Linux to avoid overwrite races.
 - The daemon data directory is excluded from watcher updates and default-root traversal.
 - Large scans use bounded channels to avoid unbounded path accumulation.
 
@@ -93,9 +94,10 @@ A few invariants keep the split from decaying:
 
 - The event loop polls for terminal input and worker results but only redraws when visible state changes; list rows are built only for the visible viewport.
 - Query edits are debounced (110 ms) and executed on a query worker; obsolete generations are discarded. File operations run on a separate operation worker with one in-flight op, keeping rendering and typing responsive during slow trash copies or IPC.
-- Input is sanitized against control characters. Delete confirmation displays the target path, and operation feedback remains visible across the automatic post-operation refresh query.
+- Input is sanitized against control characters. File actions are blocked while a query is debouncing/loading so stale rows cannot be opened, renamed, or deleted; actions without a selection report why. Delete confirmation displays a middle-ellipsized target path (always keeping the prompt visible), and operation feedback remains visible across the automatic post-operation refresh query.
+- Highlight literals are folded once per frame; narrow terminals (32–63 columns) keep a compact key hint visible while smaller terminals show the minimum-size message.
 - A panic hook and explicit cleanup restore raw mode, bracketed paste, alternate screen, and cursor visibility on every exit path.
 
 ## IPC isolation
 
-Each application data directory has its own random loopback endpoint in `daemon.addr`, PID in `daemon.pid`, and random token in `ipc.token`. Independent `XDG_DATA_HOME` values therefore run independent daemons. Oversized requests, malformed JSON, and bad tokens are rejected without terminating workers; `RemoveRoot` is serialized with other writer operations.
+Each application data directory has its own random loopback endpoint in `daemon.addr`, PID in `daemon.pid`, and random token in `ipc.token`. Independent `XDG_DATA_HOME` values therefore run independent daemons. Oversized requests, malformed JSON, and bad tokens are rejected without terminating workers; `RemoveRoot` is serialized with other writer operations. Symlinked coordination files or data directories are refused without touching their targets. Managed startup fails immediately if the child daemon exits.

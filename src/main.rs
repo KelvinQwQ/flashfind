@@ -28,7 +28,20 @@ fn display_path(path: &Path) -> String {
     sanitize_terminal(&path.to_string_lossy())
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(error) = run() {
+        let mut chain = error.chain();
+        if let Some(first) = chain.next() {
+            eprintln!("Error: {}", sanitize_terminal(&first.to_string()));
+        }
+        for cause in chain {
+            eprintln!("Caused by: {}", sanitize_terminal(&cause.to_string()));
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     match Cli::parse().command.unwrap_or(Command::Tui) {
         Command::Tui => run_tui(),
         Command::Daemon {
@@ -322,7 +335,7 @@ fn run_trash(action: Option<TrashAction>, json: bool) -> Result<()> {
         }
         TrashAction::Restore { id } => {
             let entry = bin.restore(id.as_deref())?;
-            println!("restored {}", entry.original.display());
+            println!("restored {}", display_path(&entry.original));
             Ok(())
         }
         TrashAction::Purge => {

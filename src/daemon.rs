@@ -14,7 +14,7 @@ use flashfind::protocol::{ErrorKind, Response, WatcherHealth, WireRequest};
 use flashfind::trash::TrashBin;
 use flashfind::{default_roots, Index, IndexedRootStats};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -33,6 +33,9 @@ pub(crate) const LOOPBACK_ADDRESS: &str = "127.0.0.1:0";
 pub(crate) const EVENT_BATCH_WINDOW: Duration = Duration::from_millis(2);
 pub(crate) const EVENT_QUEUE_CAPACITY: usize = 4_096;
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ROOT_RECONCILE_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 const UNWATCHED_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Commands accepted by the single index-writer thread.
@@ -376,8 +379,15 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
                 if shutdown_requested.load(Ordering::Acquire) {
                     break;
                 }
-                if client_sender.send(stream).is_err() {
-                    bail!("FlashFind IPC workers stopped");
+                match client_sender.try_send(stream) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        // Shed excess connections instead of blocking accept
+                        // when authenticated requests already fill the queue.
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        bail!("FlashFind IPC workers stopped")
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -450,6 +460,8 @@ pub(crate) fn index_writer(
 
     let mut last_fallback = Instant::now();
     let mut last_reconcile = Instant::now();
+    let mut last_roots_version = index.data_version()?;
+    let mut last_full_reconcile = Instant::now();
     let summaries = index.root_summaries()?;
     let initial_roots = roots_needing_initial_scan(&roots, &summaries);
     for root in initial_roots {
@@ -466,7 +478,7 @@ pub(crate) fn index_writer(
         }
     }
     loop {
-        match receiver.recv_timeout(Duration::from_millis(100)) {
+        match receiver.recv_timeout(WRITER_POLL_INTERVAL) {
             Ok(Ok(event)) => {
                 // Coalesce a short burst. Recursive operations emit one event
                 // per child on inotify; handling each in its own SQLite
@@ -547,42 +559,53 @@ pub(crate) fn index_writer(
         // idle, so a busy directory cannot starve reconciliation or fallback.
         if last_reconcile.elapsed() >= Duration::from_secs(2) {
             last_reconcile = Instant::now();
-            // `flashfind roots remove` (and externally added roots) can change
-            // the database while the daemon is up. Reconcile the watched set
-            // without a restart.
-            let summaries = index.root_summaries()?;
-            let registered = summaries
-                .iter()
-                .map(|summary| summary.path.clone())
-                .collect::<HashSet<_>>();
-            unwatch_unregistered_roots(
-                &registered,
-                &mut watcher,
-                &mut roots,
-                &mut watched,
-                &mut unwatched,
-            );
-            for summary in &summaries {
-                let root = summary.path.clone();
-                if roots.iter().any(|known| known == &root) || !root.is_dir() {
-                    continue;
-                }
-                ensure_root_watched(
+            let roots_version = index.data_version()?;
+            let periodic = last_full_reconcile.elapsed() >= ROOT_RECONCILE_FALLBACK_INTERVAL;
+            let mut health_changed = false;
+            if roots_version != last_roots_version || periodic {
+                last_roots_version = roots_version;
+                last_full_reconcile = Instant::now();
+                // `flashfind roots remove` (and externally added roots) can
+                // change the database while the daemon is up. Reconcile the
+                // watched set without a restart, but avoid re-aggregating
+                // every indexed row every two seconds when nothing changed.
+                let summaries = index.root_summaries()?;
+                let registered = summaries
+                    .iter()
+                    .map(|summary| summary.path.clone())
+                    .collect::<HashSet<_>>();
+                unwatch_unregistered_roots(
+                    &registered,
                     &mut watcher,
-                    &root,
                     &mut roots,
                     &mut watched,
                     &mut unwatched,
                 );
-                // Register the watch first, then scan so the scan closes any
-                // change window from a root added outside the IPC path.
-                match index.index_root(&root) {
-                    Ok(stats) => {
-                        eprintln!("added root {} ({} entries)", root.display(), stats.indexed);
-                        let _ = index.checkpoint();
+                for summary in &summaries {
+                    let root = summary.path.clone();
+                    if roots.iter().any(|known| known == &root) || !root.is_dir() {
+                        continue;
                     }
-                    Err(error) => eprintln!("could not add root {}: {error:#}", root.display()),
+                    ensure_root_watched(
+                        &mut watcher,
+                        &root,
+                        &mut roots,
+                        &mut watched,
+                        &mut unwatched,
+                    );
+                    // Register the watch first, then scan so the scan closes any
+                    // change window from a root added outside the IPC path.
+                    match index.index_root(&root) {
+                        Ok(stats) => {
+                            eprintln!("added root {} ({} entries)", root.display(), stats.indexed);
+                            let _ = index.checkpoint();
+                        }
+                        Err(error) => {
+                            eprintln!("could not add root {}: {error:#}", root.display());
+                        }
+                    }
                 }
+                health_changed = true;
             }
             if !unwatched.is_empty() && last_fallback.elapsed() >= UNWATCHED_RESCAN_INTERVAL {
                 last_fallback = Instant::now();
@@ -610,8 +633,11 @@ pub(crate) fn index_writer(
                         }
                     }
                 }
+                health_changed = true;
             }
-            publish_watch_health(health, &watched, &unwatched);
+            if health_changed {
+                publish_watch_health(health, &watched, &unwatched);
+            }
         }
     }
 }
@@ -643,6 +669,7 @@ pub(crate) fn apply_events(
         .collect::<HashSet<_>>();
     // (path, root, refreshes an entire directory subtree)
     let mut updates: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    let mut update_positions: HashMap<PathBuf, usize> = HashMap::new();
     for event in events {
         if matches!(
             event.kind,
@@ -702,12 +729,10 @@ pub(crate) fn apply_events(
                     }
                     Err(_) => false,
                 };
-            if let Some((_, _, existing_subtree)) = updates
-                .iter_mut()
-                .find(|(known_path, _, _)| known_path == &path)
-            {
-                *existing_subtree |= subtree;
+            if let Some(&index) = update_positions.get(&path) {
+                updates[index].2 |= subtree;
             } else {
+                update_positions.insert(path.clone(), updates.len());
                 updates.push((path, root.clone(), subtree));
             }
         }
@@ -720,12 +745,15 @@ pub(crate) fn apply_events(
         .iter()
         .filter(|(_, _, subtree)| *subtree)
         .map(|(path, _, _)| path.clone())
-        .collect::<Vec<_>>();
-    updates.retain(|(path, _, _)| {
-        !subtree_paths
-            .iter()
-            .any(|parent| parent != path && path.starts_with(parent))
-    });
+        .collect::<HashSet<_>>();
+    if !subtree_paths.is_empty() {
+        updates.retain(|(path, _, _)| {
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| subtree_paths.contains(ancestor))
+        });
+    }
     let mut file_updates = std::collections::BTreeMap::<PathBuf, Vec<PathBuf>>::new();
     for (path, root, subtree) in updates {
         if subtree {
@@ -770,7 +798,7 @@ pub(crate) fn handle_client(
     trash: &TrashBin,
     writer: Option<&WriterHandle>,
 ) -> Result<bool> {
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT))?;
     let mut line = String::new();
     BufReader::new(stream.try_clone()?)
         .take(MAX_REQUEST_BYTES)

@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 use crate::cli::MAX_SEARCH_LIMIT;
 use crate::daemon::WriterHandle;
 
+const MAX_INDEX_ROOTS: usize = 64;
+const MAX_ROOT_PATH_BYTES: usize = 4096;
+
 /// Result of one authenticated request.
 pub(crate) struct Outcome {
     pub(crate) response: Response,
@@ -78,16 +81,36 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
                 }
             }
         }
-        Request::Index { roots } => match writer {
-            Some(writer) => {
-                let roots = roots.into_iter().map(std::path::PathBuf::from).collect();
-                match writer.index_roots(roots) {
-                    Ok(stats) => Response::Indexed(stats),
-                    Err(error) => Response::error(ErrorKind::Io, error.to_string()),
+        Request::Index { roots } => {
+            if roots.len() > MAX_INDEX_ROOTS {
+                Response::error(
+                    ErrorKind::Other,
+                    format!(
+                        "too many index roots ({}); maximum is {MAX_INDEX_ROOTS}",
+                        roots.len()
+                    ),
+                )
+            } else if let Some(root) = roots.iter().find(|root| root.len() > MAX_ROOT_PATH_BYTES) {
+                Response::error(
+                    ErrorKind::Other,
+                    format!(
+                        "index root path is too long ({} bytes; maximum is {MAX_ROOT_PATH_BYTES})",
+                        root.len()
+                    ),
+                )
+            } else {
+                match writer {
+                    Some(writer) => {
+                        let roots = roots.into_iter().map(std::path::PathBuf::from).collect();
+                        match writer.index_roots(roots) {
+                            Ok(stats) => Response::Indexed(stats),
+                            Err(error) => Response::error(ErrorKind::Io, error.to_string()),
+                        }
+                    }
+                    None => Response::error(ErrorKind::Internal, "index writer is unavailable"),
                 }
             }
-            None => Response::error(ErrorKind::Internal, "index writer is unavailable"),
-        },
+        }
         Request::RemoveRoot { path } => match writer {
             Some(writer) => match writer.remove_root(PathBuf::from(&path)) {
                 Ok(true) => Response::Ok(format!("removed {path}")),
@@ -123,11 +146,14 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
                     format!("destination already exists: {}", to_path.display()),
                 )
             } else {
-                // shortcut: existence check is not atomic against a concurrent
-                // writer creating `to`; use renameat2(RENAME_NOREPLACE) if the
-                // daemon ever accepts untrusted concurrent renames.
-                match fs::rename(from_path, to_path) {
+                match flashfind::platform::rename_noreplace(from_path, to_path) {
                     Ok(()) => Response::Ok(format!("renamed to {to}")),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Response::error(
+                            ErrorKind::Io,
+                            format!("destination already exists: {}", to_path.display()),
+                        )
+                    }
                     Err(error) => {
                         let kind = if error.kind() == std::io::ErrorKind::NotFound {
                             ErrorKind::NotFound
@@ -431,6 +457,49 @@ mod tests {
         }
         assert!(!source.exists());
         assert_eq!(fs::read_to_string(&destination).unwrap(), "payload");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn index_requests_reject_excessive_root_counts_and_paths() {
+        let dir = fixture("index-limits");
+        let index = Index::open(":memory:").unwrap();
+        let health = health();
+        let trash = TrashBin::open(dir.join("trash")).unwrap();
+        let context = || Context {
+            index: &index,
+            health: &health,
+            trash: &trash,
+            writer: None,
+        };
+
+        let too_many = execute(
+            Request::Index {
+                roots: (0..MAX_INDEX_ROOTS + 1)
+                    .map(|index| format!("/tmp/root-{index}"))
+                    .collect(),
+            },
+            context(),
+        )
+        .unwrap()
+        .response;
+        match too_many {
+            Response::Error(error) => assert!(error.message.contains("too many index roots")),
+            _ => panic!("expected root-count error"),
+        }
+
+        let too_long = execute(
+            Request::Index {
+                roots: vec!["/".repeat(MAX_ROOT_PATH_BYTES + 1)],
+            },
+            context(),
+        )
+        .unwrap()
+        .response;
+        match too_long {
+            Response::Error(error) => assert!(error.message.contains("path is too long")),
+            _ => panic!("expected root-path error"),
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

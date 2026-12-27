@@ -9,6 +9,7 @@ All notable changes to FlashFind are documented in this file.
 - Added `--json` machine-readable output to `daemon status`, `roots`, and `trash` list commands while keeping existing text output unchanged.
 - Added TUI Search shortcuts: `Ctrl-U` clears the query (or rename buffer), `Ctrl-W` deletes the previous word on grapheme boundaries, and `Home`/`End` jump to the first/last loaded result and load more near the end.
 - Added clear TUI states for empty query help, searching, loading more, no matches, and operation progress; result titles now show position/loaded count (`200+` when more pages exist) and the active sort.
+- Added compact TUI key hints for 32–63 column terminals and explicit “没有可操作的结果” feedback when an action is pressed without a selection.
 
 ### Security
 
@@ -16,6 +17,10 @@ All notable changes to FlashFind are documented in this file.
 - Compare IPC tokens without returning early on the first mismatched byte.
 - Reply with a typed protocol error to malformed IPC JSON instead of closing the connection silently.
 - Restrict terminal panic/error cleanup so the TUI always restores raw mode, bracketed paste, alternate screen, and cursor visibility.
+- Open coordination files with `O_NOFOLLOW | O_CLOEXEC`, verify regular-file ownership, reject symlinked/non-directory data paths, and cap small private-file reads; a symlinked token, lock, endpoint, PID, or log path is refused without touching its target.
+- Use atomic `renameat2(RENAME_NOREPLACE)` on Linux for daemon renames and trash moves/restores, preventing destination overwrite races; cap trash journals at 16 MiB and read daemon logs from at most their final 5 MiB.
+- Bound query nesting depth to 64 and expression terms to 128, cap IPC index requests at 64 roots / 4 KiB per root, shed excess IPC connections instead of blocking accept, and shorten pre-auth request reads to 2 seconds.
+- Sanitize every human-readable CLI error chain so filenames and service errors cannot inject terminal control sequences; `trash restore` output is sanitized too.
 
 ### Performance
 
@@ -24,14 +29,18 @@ All notable changes to FlashFind are documented in this file.
 - Skip DDL and trigger setup when the SQLite `user_version` is already current, and skip rewriting `PRAGMA journal_mode=WAL` when the database is already in WAL mode.
 - Added a single-term top-k relevance path using partial selection instead of sorting the full candidate window, switched compound AND/OR evaluation from `BTreeMap` to `HashMap`, and added a deterministic FTS `rowid` tie-breaker.
 - Reuse cached prepared DELETE statements for batched file refreshes and avoid a database directory lookup for existing non-directory watcher events.
-- TUI redraws only on state/terminal changes and builds list rows only for the visible viewport instead of every loaded result on each frame.
+- TUI redraws only on state/terminal changes, builds list rows only for the visible viewport, and folds highlight literals once per frame instead of per row.
+- Eliminated quadratic watcher event deduplication/subtree pruning with a position map and ancestor set; incremental refresh now stats each changed path once and reuses that metadata for exclusion checks.
+- Root reconciliation now checks SQLite `PRAGMA data_version` every 2 seconds and only re-aggregates the full `files` table when roots change (or on a 30-second safety pass).
+- Removed a duplicate `name_folded` column/allocation from every search candidate and reduced the idle writer poll interval from 100 ms to 25 ms for faster index/remove round trips.
 
 ### Changed
 
 - File operations in the TUI (open, reveal, rename, delete, undo) run on a background worker with pending/busy feedback, so slow trash copies or IPC cannot freeze rendering or key handling.
 - `roots remove` is executed by the daemon writer over IPC when a compatible daemon is running, stopping the watch immediately instead of waiting for the 2-second reconciliation loop.
 - Rename now rejects identical source/destination paths and reports the destination on success; CLI/TUI feedback is command-appropriate (`flashfind trash restore` for CLI delete, `Ctrl-Z` hint for TUI delete).
-- TUI delete confirmation shows the target path, keeps operation feedback visible across the automatic refresh query, and sizes the dialog so the prompt is not clipped on 24-row terminals.
+- TUI delete confirmation shows the target path (middle-ellipsized to keep both path ends when very long), keeps operation feedback visible across the automatic refresh query, and always keeps the confirmation prompt visible on 24-row terminals.
+- TUI file actions are disabled while the query is debouncing/loading so Enter/F2/Delete can never target stale rows from the previous query.
 - TUI rename mode shows the source path, cancels empty/unchanged input without sending a request, and supports `Ctrl-U`.
 - TUI status hints become responsive to terminal width; terminals smaller than 24×7 show a clear minimum-size message.
 - Highlighting now strips parentheses from literals and lowercases each value/literal character once per row instead of per comparison.
@@ -41,6 +50,7 @@ All notable changes to FlashFind are documented in this file.
 - Extended the IPC client timeout for `delete`/`undo` to 10 minutes so large cross-filesystem trash copies do not time out while the daemon is still working.
 - Empty `roots` list prints guidance to stderr while stdout stays empty for scripts; `--json` is rejected for non-list/restore/purge actions.
 - Startup daemon roots now include relative `--root` arguments resolved before root selection.
+- Managed daemon startup now fails immediately if the child process exits instead of waiting the full 30-second readiness deadline.
 
 ### Fixed
 
@@ -50,6 +60,7 @@ All notable changes to FlashFind are documented in this file.
 - Fixed TUI operation success hints being immediately overwritten by the refresh query.
 - Fixed TUI delete dialog clipping at 20-row/24-row terminal heights.
 - Bumped the IPC protocol to version 10 for the `RemoveRoot` request.
+- Fixed rename and trash restore overwrite races, symlink-following coordination files, and stale-result actions during TUI search debounce.
 
 ## [0.1.17] - 2026-12-27
 

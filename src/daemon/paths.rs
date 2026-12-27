@@ -6,7 +6,6 @@
 
 use anyhow::Result;
 use flashfind::data_dir;
-use std::fs;
 use std::path::PathBuf;
 
 pub(crate) const DAEMON_LOG_NAME: &str = "daemon.log";
@@ -21,7 +20,7 @@ pub(crate) fn daemon_log_path() -> Result<PathBuf> {
 
 /// PID recorded by the running daemon, if the pid file is present and valid.
 pub(crate) fn daemon_pid() -> Option<u32> {
-    fs::read_to_string(data_dir().ok()?.join(DAEMON_PID_NAME))
+    flashfind::read_private_file(&data_dir().ok()?.join(DAEMON_PID_NAME))
         .ok()?
         .trim()
         .parse()

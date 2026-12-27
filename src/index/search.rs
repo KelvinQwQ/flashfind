@@ -18,8 +18,8 @@ const MAX_RESULT_WINDOW: usize = 10_001;
 /// later page are slices of the same ordering instead of two different scans.
 const MAX_CANDIDATE_WINDOW: usize = 40_000;
 
-/// Raw candidate row: `(path, kind, size, modified, name_folded, name_folded)`.
-type Candidate = (String, Kind, u64, Option<i64>, String, String);
+/// Raw candidate row: `(path, kind, size, modified, name_folded)`.
+type Candidate = (String, Kind, u64, Option<i64>, String);
 
 /// A single query term, resolved into a candidate strategy and an exact matcher.
 ///
@@ -83,7 +83,7 @@ impl Term {
         let mut candidates = Vec::new();
         if self.literal.chars().count() >= 3 {
             let mut statement = connection.prepare(
-                "SELECT f.path, f.kind, f.size, f.modified, f.name_folded, f.name_folded
+                "SELECT f.path, f.kind, f.size, f.modified, f.name_folded
                  FROM file_grams g JOIN files f ON f.id = g.rowid
                  WHERE g.name_folded MATCH ?1
                  ORDER BY rank, f.rowid
@@ -100,7 +100,7 @@ impl Term {
             // candidate set; the asynchronous TUI keeps this off the UI thread.
             let pattern = like_contains_pattern(&self.literal);
             let mut statement = connection.prepare(
-                "SELECT path, kind, size, modified, name_folded, name_folded FROM files
+                "SELECT path, kind, size, modified, name_folded FROM files
                  WHERE name_folded LIKE ?1 ESCAPE '\\'
                  LIMIT ?2",
             )?;
@@ -115,7 +115,7 @@ impl Term {
                 pure_glob_shape(&self.pattern).expect("pattern has no literal");
             let operator = if has_star { ">=" } else { "=" };
             let sql = format!(
-                "SELECT path, kind, size, modified, name_folded, name_folded FROM files
+                "SELECT path, kind, size, modified, name_folded FROM files
                  WHERE length(name_folded) {operator} ?1
                  LIMIT ?2"
             );
@@ -381,7 +381,7 @@ fn compare_scored(left: &(Candidate, u8), right: &(Candidate, u8)) -> std::cmp::
         .then_with(|| left.0 .0.cmp(&right.0 .0))
 }
 
-fn search_result((path, kind, size, modified, _, _): Candidate) -> SearchResult {
+fn search_result((path, kind, size, modified, _): Candidate) -> SearchResult {
     SearchResult {
         path: PathBuf::from(path),
         kind,
@@ -430,7 +430,6 @@ fn row_from_query(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
         row.get::<_, i64>(2)? as u64,
         row.get(3)?,
         row.get(4)?,
-        row.get(5)?,
     ))
 }
 

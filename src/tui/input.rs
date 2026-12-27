@@ -61,7 +61,7 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
             }
             KeyCode::Enter => operate(app, OperationKind::Open, |path| Request::Open { path }),
             KeyCode::Delete => {
-                if !app.reject_if_busy() {
+                if app.can_act() {
                     if let Some(path) = app.selected_path() {
                         app.confirm_delete_path = Some(path);
                         app.mode = Mode::ConfirmDelete;
@@ -75,7 +75,7 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
             }
             KeyCode::Char('s') if modifiers.contains(KeyModifiers::CONTROL) => app.cycle_sort(),
             KeyCode::F(2) => {
-                if !app.reject_if_busy() {
+                if app.can_act() {
                     if let Some(path) = app.selected_path() {
                         app.rename = Path::new(&path)
                             .file_name()
@@ -505,6 +505,69 @@ mod tests {
         assert!(app.pending_op.is_none());
         assert!(app.status.contains("取消"));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_results_are_not_actionable_while_the_query_is_pending() {
+        let mut app = App::new();
+        app.query = "report".into();
+        app.submitted_query = "report".into();
+        app.results = vec![result("/tmp/report.txt")];
+        app.selected = 0;
+        let (sender, receiver) = mpsc::channel();
+        app.op_sender = sender;
+
+        handle_paste(&mut app, "x");
+        assert!(app.searching);
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert!(app.status.contains("搜索中"), "{}", app.status);
+        assert!(receiver.try_recv().is_err());
+
+        handle_key(&mut app, KeyCode::F(2), KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.status.contains("搜索中"), "{}", app.status);
+
+        handle_key(&mut app, KeyCode::Delete, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.status.contains("搜索中"), "{}", app.status);
+        assert!(receiver.try_recv().is_err());
+
+        // Once the fresh page is ready, actions target the new result.
+        app.query = "reportx".into();
+        app.submitted_query = "reportx".into();
+        app.searching = false;
+        app.results = vec![result("/tmp/reportx.txt")];
+        app.selected = 0;
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.pending_op, Some(OperationKind::Open));
+        assert!(matches!(
+            receiver.try_recv().unwrap().request,
+            Request::Open { .. }
+        ));
+    }
+
+    #[test]
+    fn actions_without_a_selection_explain_why_they_were_ignored() {
+        let mut app = App::new();
+        let (sender, receiver) = mpsc::channel();
+        app.op_sender = sender;
+
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert!(app.status.contains("没有可操作的结果"), "{}", app.status);
+        handle_key(&mut app, KeyCode::F(2), KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.status.contains("没有可操作的结果"), "{}", app.status);
+        handle_key(&mut app, KeyCode::Delete, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.mode, Mode::Search);
+        assert!(receiver.try_recv().is_err());
+
+        // Undo remains available even when the current query shows no rows.
+        handle_key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL).unwrap();
+        assert_eq!(app.pending_op, Some(OperationKind::Undo));
+        assert!(matches!(
+            receiver.try_recv().unwrap().request,
+            Request::Undo
+        ));
     }
 
     #[test]

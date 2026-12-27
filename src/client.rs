@@ -10,7 +10,6 @@ use flashfind::protocol::{Request, Response, WireRequest};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::paths::{DAEMON_ENDPOINT_NAME, IPC_TOKEN_NAME};
@@ -18,7 +17,7 @@ use crate::daemon::paths::{DAEMON_ENDPOINT_NAME, IPC_TOKEN_NAME};
 /// Reads the loopback endpoint the daemon advertised for this data directory.
 pub(crate) fn daemon_endpoint() -> Result<std::net::SocketAddr> {
     let path = flashfind::data_dir()?.join(DAEMON_ENDPOINT_NAME);
-    let endpoint = fs::read_to_string(&path)
+    let endpoint = flashfind::read_private_file(&path)
         .with_context(|| format!("could not read daemon endpoint {}", path.display()))?;
     endpoint
         .trim()
@@ -61,9 +60,9 @@ pub(crate) fn send_request(request: Request) -> Result<Response> {
 pub(crate) fn ipc_token() -> Result<String> {
     let directory = flashfind::ensure_data_dir()?;
     let path = directory.join(IPC_TOKEN_NAME);
-    if let Ok(token) = fs::read_to_string(&path) {
+    if let Ok(token) = flashfind::read_private_file(&path) {
         if token_is_complete(&token) {
-            restrict_token_permissions(&path);
+            let _ = flashfind::tighten_private_file_permissions(&path);
             return Ok(token);
         }
     }
@@ -85,7 +84,9 @@ pub(crate) fn ipc_token() -> Result<String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         let mut file = options
             .open(&temporary)
@@ -105,9 +106,9 @@ pub(crate) fn ipc_token() -> Result<String> {
         Ok(()) => Ok(token),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             for _ in 0..50 {
-                if let Ok(existing) = fs::read_to_string(&path) {
+                if let Ok(existing) = flashfind::read_private_file(&path) {
                     if token_is_complete(&existing) {
-                        restrict_token_permissions(&path);
+                        let _ = flashfind::tighten_private_file_permissions(&path);
                         return Ok(existing);
                     }
                 }
@@ -124,16 +125,6 @@ pub(crate) fn ipc_token() -> Result<String> {
 
 fn token_is_complete(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn restrict_token_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// Cheap liveness probe: can a TCP connection be established?

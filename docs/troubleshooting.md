@@ -63,6 +63,14 @@ bidirectional controls are displayed with visible escapes so a filename cannot
 inject terminal sequences or reorder the screen. The index and operations still
 use the exact path; use `--json` when you need the raw path for scripting.
 
+## `daemon exited during startup` or a symlinked coordination path
+
+FlashFind refuses to open symlinked data directories or `ipc.token` / `daemon.lock` / `daemon.pid` / `daemon.addr` / `daemon.log` files, and managed startup now fails immediately when its child exits. Inspect the reported log path (`flashfind daemon logs`) and replace any unexpected symlink inside the application data directory with a regular file or remove it, then retry. The target of a rejected symlink is never read, truncated, or chmodded.
+
+## Query is too complex
+
+Expressions are limited to 128 terms and 64 nested parentheses to bound CPU/stack usage against hostile queries. Split a huge query into smaller terms or simplify nested grouping. The daemon remains healthy and returns a typed query error.
+
 ## JSON output flags
 
 `flashfind daemon status --json`, `flashfind roots --json`, and

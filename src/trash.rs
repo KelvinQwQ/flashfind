@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_TRASH_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+
 /// One path currently held in the trash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrashedEntry {
@@ -202,11 +204,24 @@ fn unix_now() -> i64 {
 }
 
 fn read_journal(path: &Path) -> Result<Vec<TrashedEntry>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() > MAX_TRASH_JOURNAL_BYTES =>
+        {
+            bail!("refusing invalid trash journal {}", path.display());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
+    }
     match fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(Vec::new()),
         Ok(text) => serde_json::from_str(&text)
             .with_context(|| format!("invalid trash journal {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
     }
 }
@@ -249,21 +264,13 @@ fn write_journal(path: &Path, entries: &[TrashedEntry]) -> Result<()> {
 }
 
 fn open_lock_file(path: &Path) -> Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
+    crate::open_private_file(path, false)
         .with_context(|| format!("could not open trash lock {}", path.display()))
 }
 
 /// Moves a path, falling back to copy+delete across filesystem boundaries.
 fn move_path(from: &Path, to: &Path) -> Result<()> {
-    match fs::rename(from, to) {
+    match crate::platform::rename_noreplace(from, to) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             copy_then_remove(from, to)
@@ -274,6 +281,9 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn copy_then_remove(from: &Path, to: &Path) -> Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        bail!("destination already exists: {}", to.display());
+    }
     let metadata = fs::symlink_metadata(from)?;
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
@@ -388,6 +398,26 @@ mod tests {
         // The conflicting file is untouched and the entry stays restorable.
         assert_eq!(fs::read_to_string(&file).unwrap(), "new");
         assert_eq!(bin.list().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn oversized_journal_is_rejected_before_reading() {
+        let work = fixture("journal-limit");
+        let bin = TrashBin::open(work.join("bin")).unwrap();
+        let journal = work.join("bin/journal.json");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&journal)
+            .unwrap();
+        file.set_len(MAX_TRASH_JOURNAL_BYTES + 1).unwrap();
+        let error = bin.list().unwrap_err();
+        assert!(
+            error.to_string().contains("refusing invalid trash journal"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(work);
     }
 

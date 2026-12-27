@@ -252,6 +252,23 @@ impl App {
         true
     }
 
+    /// File actions must not target stale rows while the query is debouncing
+    /// or a new page is still loading. Explains why an action was ignored.
+    fn can_act(&mut self) -> bool {
+        if self.reject_if_busy() {
+            return false;
+        }
+        if self.searching || self.query != self.submitted_query {
+            self.set_status(SEARCHING_STATUS);
+            return false;
+        }
+        if self.selected_path().is_none() {
+            self.set_status("没有可操作的结果");
+            return false;
+        }
+        true
+    }
+
     fn start_operation(&mut self, kind: OperationKind, request: Request) -> bool {
         if let Some(pending) = self.pending_op {
             self.status = format!("{}，请稍候…", pending_status(pending));
@@ -611,7 +628,7 @@ pub(crate) fn tui_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) ->
 }
 
 fn operate(app: &mut App, kind: OperationKind, build: impl FnOnce(String) -> Request) {
-    if app.reject_if_busy() {
+    if !app.can_act() {
         return;
     }
     let Some(path) = app.selected_path() else {
