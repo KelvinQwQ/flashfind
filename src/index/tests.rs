@@ -4,7 +4,7 @@ use super::query::{parse_expression, Expr};
 use super::scan::unix_seconds;
 use super::schema::grams;
 use super::search::{
-    glob_matches_compiled, like_contains_pattern, longest_literal, pure_glob_shape,
+    fold, glob_matches_compiled, like_contains_pattern, longest_literal, pure_glob_shape,
 };
 use super::*;
 use rusqlite::{params, Connection};
@@ -584,6 +584,155 @@ fn parses_parentheses_with_correct_precedence() {
     assert!(parse_expression("(a | b").is_err());
     assert!(parse_expression("()").is_err());
     assert!(parse_expression("a & (b | )").is_err());
+}
+
+#[test]
+fn relevance_orders_exact_then_prefix_then_substring() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-rank-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("strawberry.txt"), "x").unwrap();
+    fs::write(root.join("berry-pie.txt"), "x").unwrap();
+    fs::write(root.join("berry"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    let names = index
+        .search_expression_sorted("berry", 10, SortKey::Relevance)
+        .unwrap()
+        .into_iter()
+        .filter_map(|result| {
+            result
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["berry", "berry-pie.txt", "strawberry.txt"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn unicode_names_match_across_nfc_and_nfd() {
+    assert_eq!(fold("Cafe\u{301}"), fold("CAFÉ"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-unicode-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    // Decomposed (NFD) name as produced by some macOS filesystems.
+    fs::write(root.join("Cafe\u{301}.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    let matches = index.search("CAFÉ", 10).unwrap();
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].path.ends_with("Cafe\u{301}.txt"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn schema_v2_recomputes_legacy_folded_names() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-migrate-nfc-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("Cafe\u{301}.txt"), "x").unwrap();
+    let database = root.join("index.sqlite3");
+    {
+        let mut index = Index::open(&database).unwrap();
+        index.index_root(&root).unwrap();
+        assert_eq!(index.search("CAFÉ", 10).unwrap().len(), 1);
+    }
+    // Emulate a v1 index written by an older build (lowercase only, no NFC).
+    {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute(
+                "UPDATE files SET name_folded = 'cafe\u{301}.txt' WHERE name_folded = 'café.txt'",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let index = Index::open(&database).unwrap();
+    assert_eq!(index.search("CAFÉ", 10).unwrap().len(), 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn name_sort_uses_entry_name_across_directories() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-name-sort-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("z")).unwrap();
+    fs::write(root.join("a").join("zzz.txt"), "x").unwrap();
+    fs::write(root.join("z").join("aaa.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    index.index_root(&root).unwrap();
+    let names = index
+        .search_expression_sorted("*.txt", 10, SortKey::Name)
+        .unwrap()
+        .into_iter()
+        .filter_map(|result| {
+            result
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["aaa.txt", "zzz.txt"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_names_are_skipped_without_failing_the_root() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "flashfind-nonutf8-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    // Two different invalid names that both collapse to the same lossy string.
+    fs::write(root.join(OsStr::from_bytes(b"bad-\xff.txt")), "x").unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"bad-\xfe.txt")), "x").unwrap();
+    fs::write(root.join("good.txt"), "x").unwrap();
+    let mut index = Index::open(":memory:").unwrap();
+    let stats = index.index_root(&root).unwrap();
+    assert_eq!(stats.skipped, 2);
+    assert!(index
+        .search("good", 10)
+        .unwrap()
+        .iter()
+        .any(|result| result.path.ends_with("good.txt")));
+    assert!(index.search("bad", 10).unwrap().is_empty());
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

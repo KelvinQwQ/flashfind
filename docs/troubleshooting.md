@@ -31,6 +31,14 @@ flashfind daemon restart
 
 If an older daemon does not support managed shutdown, stop that one legacy process once, then rerun `daemon start`.
 
+## `watcher: degraded`
+
+Some roots could not be watched (usually Linux `fs.inotify.max_user_watches`). The daemon keeps serving searches and rescans unwatched roots every 60 seconds, retrying native watches periodically. Increase the system limit according to your distribution's documented administration procedure, then restart FlashFind to restore event-driven updates:
+
+```bash
+flashfind daemon restart
+```
+
 ## Linux inotify limits
 
 Very large homes may exceed `fs.inotify.max_user_watches`. Increase the system limit according to your distribution's documented administration procedure, then restart FlashFind.

@@ -5,8 +5,7 @@
 //! [`crate::daemon::manage`], which depends on this module rather than the
 //! other way around.
 
-use anyhow::{Context, Result};
-use flashfind::data_dir;
+use anyhow::{bail, Context, Result};
 use flashfind::protocol::{Request, Response, WireRequest};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -17,7 +16,7 @@ use crate::daemon::paths::{DAEMON_ENDPOINT_NAME, IPC_TOKEN_NAME};
 
 /// Reads the loopback endpoint the daemon advertised for this data directory.
 pub(crate) fn daemon_endpoint() -> Result<std::net::SocketAddr> {
-    let path = data_dir()?.join(DAEMON_ENDPOINT_NAME);
+    let path = flashfind::data_dir()?.join(DAEMON_ENDPOINT_NAME);
     let endpoint = fs::read_to_string(&path)
         .with_context(|| format!("could not read daemon endpoint {}", path.display()))?;
     endpoint
@@ -29,7 +28,14 @@ pub(crate) fn daemon_endpoint() -> Result<std::net::SocketAddr> {
 /// Sends one authenticated request and returns the response.
 pub(crate) fn send_request(request: Request) -> Result<Response> {
     let mut stream = TcpStream::connect_timeout(&daemon_endpoint()?, Duration::from_millis(250))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let timeout = if matches!(request, Request::Index { .. }) {
+        // Rebuilding a root can take minutes; the daemon writer replies when
+        // the transactional rebuild has finished.
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_secs(15)
+    };
+    stream.set_read_timeout(Some(timeout))?;
     serde_json::to_writer(
         &mut stream,
         &WireRequest {
@@ -46,11 +52,17 @@ pub(crate) fn send_request(request: Request) -> Result<Response> {
 
 /// Returns the per-data-directory IPC secret, creating it on first use.
 pub(crate) fn ipc_token() -> Result<String> {
-    let directory = data_dir()?;
-    fs::create_dir_all(&directory)?;
+    let directory = flashfind::ensure_data_dir()?;
     let path = directory.join(IPC_TOKEN_NAME);
     if let Ok(token) = fs::read_to_string(&path) {
-        return Ok(token);
+        if !token.is_empty() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+            return Ok(token);
+        }
     }
     let mut bytes = [0_u8; 32];
     getrandom::getrandom(&mut bytes)
@@ -59,13 +71,33 @@ pub(crate) fn ipc_token() -> Result<String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    fs::write(&path, &token)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(token)
+    match options.open(&path) {
+        Ok(mut file) => {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+            Ok(token)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another process created the token between our read and create.
+            for _ in 0..50 {
+                if let Ok(existing) = fs::read_to_string(&path) {
+                    if !existing.is_empty() {
+                        return Ok(existing);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bail!("IPC token file exists but is empty: {}", path.display())
+        }
+        Err(error) => Err(error).with_context(|| format!("could not create {}", path.display())),
+    }
 }
 
 /// Cheap liveness probe: can a TCP connection be established?

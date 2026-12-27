@@ -3,6 +3,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
+use unicode_normalization::UnicodeNormalization;
 
 use super::query::{parse_expression, Expr};
 use super::{Index, Kind, PageCache, SearchPage, SearchResult, SortKey};
@@ -10,6 +11,11 @@ use super::{Index, Kind, PageCache, SearchPage, SearchResult, SortKey};
 /// Upper bound on a paged result window. Matches the historical CLI ceiling so
 /// `--offset` beyond it cannot silently walk a larger list.
 const MAX_RESULT_WINDOW: usize = 10_001;
+
+/// Fixed candidate window for expression queries. Keeping it independent of
+/// the requested page size makes rankings deterministic: the first page and a
+/// later page are slices of the same ordering instead of two different scans.
+const MAX_CANDIDATE_WINDOW: usize = 40_000;
 
 /// Raw candidate row: `(path, kind, size, modified, name_folded, name_folded)`.
 type Candidate = (String, Kind, u64, Option<i64>, String, String);
@@ -46,11 +52,28 @@ impl Term {
         self.pattern.is_empty()
     }
 
-    /// Exact match against a case-folded name.
-    fn matches(&self, name_folded: &str) -> bool {
+    /// Exact match against a case-folded name, returning its quality score
+    /// (higher is better) or `None` when it does not match.
+    fn match_score(&self, name_folded: &str) -> Option<u8> {
         match &self.glob {
-            Some(pattern) => glob_matches_compiled(pattern, name_folded),
-            None => name_folded.contains(&self.pattern),
+            Some(pattern) => glob_matches_compiled(pattern, name_folded).then(|| {
+                if name_folded == self.pattern {
+                    2
+                } else {
+                    1
+                }
+            }),
+            None => {
+                if name_folded == self.pattern {
+                    Some(3)
+                } else if name_folded.starts_with(&self.pattern) {
+                    Some(2)
+                } else if name_folded.contains(&self.pattern) {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -62,6 +85,7 @@ impl Term {
                 "SELECT f.path, f.kind, f.size, f.modified, f.name_folded, f.name_folded
                  FROM file_grams g JOIN files f ON f.id = g.rowid
                  WHERE g.name_folded MATCH ?1
+                 ORDER BY rank
                  LIMIT ?2",
             )?;
             let rows =
@@ -110,6 +134,16 @@ impl Index {
     /// characters and `?` exactly one. A longest literal fragment drives FTS5;
     /// the glob itself is always verified in Rust, so FTS never changes meaning.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        Ok(self
+            .search_scored(query, limit)?
+            .into_iter()
+            .map(|(result, _)| result)
+            .collect())
+    }
+
+    /// Like [`Self::search`], but keeps the per-term quality score so compound
+    /// expressions can rank exact and prefix matches ahead of inner substrings.
+    fn search_scored(&self, query: &str, limit: usize) -> Result<Vec<(SearchResult, u8)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -121,13 +155,19 @@ impl Index {
         // 200-row TUI first page cheap while allowing a CLI/user to page much
         // further than 200 without silently losing indexed matches.
         let candidate_limit = limit.saturating_mul(6).clamp(256, 50_000) as i64;
-        let mut candidates = term.candidates(&self.connection, candidate_limit)?;
-        candidates.retain(|candidate| term.matches(&candidate.4));
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(score(&term.literal, &candidate.4)));
-        Ok(candidates
+        let candidates = term.candidates(&self.connection, candidate_limit)?;
+        let mut matches = candidates
+            .into_iter()
+            .filter_map(|candidate| {
+                let score = term.match_score(&candidate.4)?;
+                Some((candidate, score))
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+        Ok(matches
             .into_iter()
             .take(limit)
-            .map(search_result)
+            .map(|(candidate, score)| (search_result(candidate), score))
             .collect())
     }
 
@@ -138,9 +178,10 @@ impl Index {
 
     /// Evaluates a parsed query expression and orders the result by `sort`.
     ///
-    /// Ranking happens over a bounded candidate window (`limit * 4`, capped at
-    /// 40k), so a metadata sort orders the matches found within that window
-    /// rather than every match in the index.
+    /// Every page is a slice of the same ranking over a fixed candidate window
+    /// (`MAX_CANDIDATE_WINDOW` per term, capped at [`MAX_RESULT_WINDOW`] total
+    /// results), so `--offset` paging and TUI "load more" never shift or
+    /// duplicate rows.
     pub fn search_expression_sorted(
         &self,
         expression: &str,
@@ -151,26 +192,23 @@ impl Index {
             return Ok(Vec::new());
         }
         let parsed = parse_expression(expression)?;
-        // Intersection quality stays high without letting a multi-term query
-        // inflate each term's candidate list into tens of thousands of rows.
-        let candidate_limit = limit.saturating_mul(4).clamp(256, 40_000);
         let mut results = self
-            .evaluate(&parsed, candidate_limit)?
+            .evaluate(&parsed, MAX_CANDIDATE_WINDOW)?
             .into_values()
             .collect::<Vec<_>>();
         sort_results(&mut results, sort);
         Ok(results
             .into_iter()
-            .take(limit)
+            .take(limit.min(MAX_RESULT_WINDOW))
             .map(|(result, _)| result)
             .collect())
     }
 
-    /// Evaluates an expression tree into path-keyed results with a match count.
+    /// Evaluates an expression tree into path-keyed results with a match score.
     ///
-    /// A `Term` contributes one match per hit; `And` intersects the path sets
-    /// and sums the counts of the terms that matched; `Or` unions them and
-    /// keeps the best count for each path.
+    /// A `Term` contributes its quality score; `And` intersects the path sets
+    /// and sums the scores of the terms that matched; `Or` unions them and
+    /// keeps the best score for each path.
     fn evaluate(
         &self,
         expression: &Expr,
@@ -179,11 +217,11 @@ impl Index {
         use std::collections::BTreeMap;
         Ok(match expression {
             Expr::Term(term) => self
-                .search(term, candidate_limit)?
+                .search_scored(term, candidate_limit)?
                 .into_iter()
-                .map(|result| {
+                .map(|(result, score)| {
                     let path = result.path.clone();
-                    (path, (result, 1_u16))
+                    (path, (result, u16::from(score)))
                 })
                 .collect(),
             Expr::And(children) => {
@@ -202,7 +240,7 @@ impl Index {
                         .filter_map(|(path, (result, score))| {
                             current
                                 .get(&path)
-                                .map(|(_, next)| (path, (result, score + next)))
+                                .map(|(_, next)| (path, (result, score.saturating_add(*next))))
                         })
                         .collect();
                 }
@@ -310,7 +348,14 @@ fn sort_results(results: &mut [(SearchResult, u16)], sort: SortKey) {
         SortKey::Relevance => {
             results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)))
         }
-        SortKey::Name => results.sort_by(|a, b| a.0.path.cmp(&b.0.path)),
+        SortKey::Name => results.sort_by_cached_key(|(result, _)| {
+            let name = result
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            (name, result.path.clone())
+        }),
         SortKey::Size => results.sort_by(|a, b| {
             b.0.size
                 .cmp(&a.0.size)
@@ -407,18 +452,8 @@ pub(super) fn glob_matches_compiled(pattern: &[char], value: &str) -> bool {
     pattern_index == pattern.len()
 }
 
-fn score(query: &str, name: &str) -> u8 {
-    if name == query {
-        3
-    } else if name.starts_with(query) {
-        2
-    } else if name.contains(query) {
-        1
-    } else {
-        0
-    }
-}
-
 pub(super) fn fold(value: &str) -> String {
-    value.to_lowercase()
+    // Canonical composition makes NFD names from macOS and NFC input agree,
+    // and lowercasing after it keeps the indexed text and queries symmetrical.
+    value.to_lowercase().nfc().collect()
 }

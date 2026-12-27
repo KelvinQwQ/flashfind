@@ -11,10 +11,10 @@ pub(crate) use manage::{
 use anyhow::{bail, Context, Result};
 use flashfind::protocol::{ErrorKind, Response, WatcherHealth, WireRequest};
 use flashfind::trash::TrashBin;
-use flashfind::{default_roots, Index};
+use flashfind::{default_roots, Index, IndexedRootStats};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -30,10 +30,73 @@ use crate::daemon::manage::DaemonPidFile;
 pub(crate) const LOOPBACK_ADDRESS: &str = "127.0.0.1:0";
 pub(crate) const EVENT_BATCH_WINDOW: Duration = Duration::from_millis(2);
 pub(crate) const EVENT_QUEUE_CAPACITY: usize = 4_096;
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+const UNWATCHED_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Commands accepted by the single index-writer thread.
+pub(crate) enum WriterCommand {
+    Index {
+        roots: Vec<PathBuf>,
+        reply: mpsc::SyncSender<std::result::Result<Vec<IndexedRootStats>, String>>,
+    },
+}
+
+/// Cloneable handle used by IPC workers to reach the writer thread.
+#[derive(Clone)]
+pub(crate) struct WriterHandle {
+    sender: mpsc::Sender<WriterCommand>,
+}
+
+impl WriterHandle {
+    pub(crate) fn index_roots(&self, roots: Vec<PathBuf>) -> Result<Vec<IndexedRootStats>> {
+        let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
+        self.sender
+            .send(WriterCommand::Index {
+                roots,
+                reply: reply_sender,
+            })
+            .map_err(|_| anyhow::anyhow!("index writer is not running"))?;
+        reply_receiver
+            .recv()
+            .map_err(|_| anyhow::anyhow!("index writer stopped before replying"))?
+            .map_err(|message| anyhow::anyhow!(message))
+    }
+}
+
+fn writer_channel() -> (WriterHandle, mpsc::Receiver<WriterCommand>) {
+    let (sender, receiver) = mpsc::channel();
+    (WriterHandle { sender }, receiver)
+}
+
+fn drain_writer_commands(commands: &mpsc::Receiver<WriterCommand>, index: &mut Index) {
+    while let Ok(WriterCommand::Index { roots, reply }) = commands.try_recv() {
+        let mut stats = Vec::new();
+        let mut failure = None;
+        for root in roots {
+            match index.index_root(&root) {
+                Ok(result) => stats.push(IndexedRootStats {
+                    path: root,
+                    indexed: result.indexed,
+                    skipped: result.skipped,
+                }),
+                Err(error) => {
+                    failure = Some(format!("could not index {}: {error:#}", root.display()));
+                    break;
+                }
+            }
+        }
+        let outcome = match failure {
+            Some(message) => Err(message),
+            None => Ok(stats),
+        };
+        let _ = reply.send(outcome);
+    }
+}
 
 /// The daemon owns writes and filesystem notifications. TUI clients only read
 /// through a separate SQLite connection managed by this local IPC server.
 pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()> {
+    let _instance_lock = manage::acquire_daemon_lock()?;
     let listener = TcpListener::bind(LOOPBACK_ADDRESS)
         .context("could not bind a local FlashFind IPC endpoint")?;
     listener.set_nonblocking(true)?;
@@ -66,8 +129,9 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
     let watcher_health = Arc::new(Mutex::new(WatcherHealth::default()));
     let trash = Arc::new(TrashBin::open_default()?);
     let writer_health = Arc::clone(&watcher_health);
+    let (writer_handle, writer_commands) = writer_channel();
     thread::spawn(move || {
-        if let Err(error) = index_writer(writer_roots, verbose, &writer_health) {
+        if let Err(error) = index_writer(writer_roots, verbose, &writer_health, writer_commands) {
             eprintln!("FlashFind index writer stopped: {error:#}");
             let mut health = writer_health.lock().expect("watcher health lock poisoned");
             health.state = "failed".into();
@@ -86,6 +150,7 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
         let token = server_token.clone();
         let health = Arc::clone(&watcher_health);
         let trash = Arc::clone(&trash);
+        let writer = writer_handle.clone();
         let shutdown_sender = shutdown_sender.clone();
         thread::spawn(move || {
             let index = match Index::open_default() {
@@ -100,7 +165,7 @@ pub(crate) fn run_daemon(extra_roots: Vec<PathBuf>, verbose: bool) -> Result<()>
                     Ok(stream) => stream,
                     Err(_) => return,
                 };
-                match handle_client(stream, &index, &token, &health, &trash) {
+                match handle_client(stream, &index, &token, &health, &trash, Some(&writer)) {
                     Ok(true) => {
                         let _ = shutdown_sender.send(());
                         return;
@@ -138,6 +203,7 @@ pub(crate) fn index_writer(
     mut roots: Vec<PathBuf>,
     verbose: bool,
     health: &Arc<Mutex<WatcherHealth>>,
+    commands: mpsc::Receiver<WriterCommand>,
 ) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
     let queue_rescan = Arc::new(AtomicBool::new(false));
@@ -159,6 +225,7 @@ pub(crate) fn index_writer(
     let mut index = Index::open_default()?;
     let watch_started = Instant::now();
     let mut watched_roots = 0;
+    let mut unwatched: Vec<PathBuf> = Vec::new();
     for root in &roots {
         if !root.is_dir() {
             eprintln!("skip unavailable root: {}", root.display());
@@ -170,16 +237,35 @@ pub(crate) fn index_writer(
             state.initializing_root = Some(root.display().to_string());
             state.watched_roots = watched_roots;
         }
-        watcher.watch(root, RecursiveMode::Recursive)?;
-        watched_roots += 1;
+        match watcher.watch(root, RecursiveMode::Recursive) {
+            Ok(()) => watched_roots += 1,
+            Err(error) => {
+                eprintln!(
+                    "could not watch {}: {error:#}; falling back to periodic rescans",
+                    root.display()
+                );
+                unwatched.push(root.clone());
+            }
+        }
     }
     {
         let mut state = health.lock().expect("watcher health lock poisoned");
-        state.state = "healthy".into();
         state.watched_roots = watched_roots;
         state.initializing_root = None;
         state.initial_watch_ms = Some(watch_started.elapsed().as_millis() as u64);
+        if unwatched.is_empty() {
+            state.state = "healthy".into();
+            state.last_error = None;
+        } else {
+            state.state = "degraded".into();
+            state.last_error = Some(format!(
+                "{} root(s) could not be watched; periodic rescan fallback active (Linux: check fs.inotify.max_user_watches)",
+                unwatched.len()
+            ));
+        }
     }
+    let mut last_fallback = Instant::now();
+    let mut last_reconcile = Instant::now();
     let empty_roots = index
         .root_summaries()?
         .into_iter()
@@ -202,7 +288,7 @@ pub(crate) fn index_writer(
         }
     }
     loop {
-        match receiver.recv_timeout(Duration::from_secs(2)) {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(event)) => {
                 // Coalesce a short burst. Recursive operations emit one event
                 // per child on inotify; handling each in its own SQLite
@@ -263,37 +349,124 @@ pub(crate) fn index_writer(
             }
             Ok(Err(error)) => eprintln!("filesystem watch error: {error}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_reconcile.elapsed() < Duration::from_secs(2) {
+                    drain_writer_commands(&commands, &mut index);
+                    continue;
+                }
+                last_reconcile = Instant::now();
                 // `flashfind index <new-root>` and `flashfind roots remove` can
                 // run while the daemon is up. Reconcile the watched set with
                 // the database so both are picked up without a restart.
-                let registered = index.indexed_roots()?;
-                let stale = roots
+                let summaries = index.root_summaries()?;
+                let registered = summaries
+                    .iter()
+                    .map(|summary| summary.path.clone())
+                    .collect::<Vec<_>>();
+                for root in roots
                     .iter()
                     .filter(|root| !registered.contains(root))
                     .cloned()
-                    .collect::<Vec<_>>();
-                for root in stale {
+                    .collect::<Vec<_>>()
+                {
                     let _ = watcher.unwatch(&root);
                     roots.retain(|watched| watched != &root);
+                    unwatched.retain(|watched| watched != &root);
                     eprintln!("stopped watching removed root {}", root.display());
                 }
-                for root in registered {
+                for summary in &summaries {
+                    let root = summary.path.clone();
                     if roots.contains(&root) || !root.is_dir() {
                         continue;
                     }
-                    watcher.watch(&root, RecursiveMode::Recursive)?;
-                    match index.index_root(&root) {
-                        Ok(stats) => {
-                            eprintln!("added root {} ({} entries)", root.display(), stats.indexed);
-                            let _ = index.checkpoint();
+                    match watcher.watch(&root, RecursiveMode::Recursive) {
+                        Ok(()) => watched_roots += 1,
+                        Err(error) => {
+                            eprintln!(
+                                "could not watch {}: {error:#}; falling back to periodic rescans",
+                                root.display()
+                            );
+                            if !unwatched.contains(&root) {
+                                unwatched.push(root.clone());
+                            }
                         }
-                        Err(error) => eprintln!("could not add root {}: {error:#}", root.display()),
+                    }
+                    // A root registered by a concurrent `flashfind index`
+                    // already has entries and only needs a watch; rebuilding
+                    // it here would scan the whole tree a second time.
+                    if summary.entries == 0 {
+                        match index.index_root(&root) {
+                            Ok(stats) => {
+                                eprintln!(
+                                    "added root {} ({} entries)",
+                                    root.display(),
+                                    stats.indexed
+                                );
+                                let _ = index.checkpoint();
+                            }
+                            Err(error) => {
+                                eprintln!("could not add root {}: {error:#}", root.display())
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "watching registered root {} ({} existing entries)",
+                            root.display(),
+                            summary.entries
+                        );
                     }
                     roots.push(root);
                 }
+                if !unwatched.is_empty() && last_fallback.elapsed() >= UNWATCHED_RESCAN_INTERVAL {
+                    last_fallback = Instant::now();
+                    let mut still = Vec::new();
+                    for root in unwatched {
+                        if !root.is_dir() {
+                            still.push(root);
+                            continue;
+                        }
+                        match watcher.watch(&root, RecursiveMode::Recursive) {
+                            Ok(()) => {
+                                watched_roots += 1;
+                                eprintln!("now watching {}", root.display());
+                                if let Err(error) = index.index_root(&root) {
+                                    eprintln!("rescan failed for {}: {error:#}", root.display());
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "still cannot watch {}: {error:#}; rescanning instead",
+                                    root.display()
+                                );
+                                if let Err(error) = index.index_root(&root) {
+                                    eprintln!("rescan failed for {}: {error:#}", root.display());
+                                }
+                                still.push(root);
+                            }
+                        }
+                    }
+                    unwatched = still;
+                }
+                {
+                    let mut state = health.lock().expect("watcher health lock poisoned");
+                    state.watched_roots = watched_roots;
+                    if unwatched.is_empty() {
+                        if state.state == "degraded" {
+                            state.state = "healthy".into();
+                            state.last_error = None;
+                        }
+                    } else if state.state == "healthy" || state.state == "degraded" {
+                        state.state = "degraded".into();
+                        state.last_error = Some(format!(
+                            "{} root(s) could not be watched; periodic rescan fallback active (Linux: check fs.inotify.max_user_watches)",
+                            unwatched.len()
+                        ));
+                    }
+                }
+                drain_writer_commands(&commands, &mut index);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("filesystem watcher stopped"),
         }
+        drain_writer_commands(&commands, &mut index);
     }
 }
 
@@ -428,10 +601,20 @@ pub(crate) fn handle_client(
     token: &str,
     health: &Arc<Mutex<WatcherHealth>>,
     trash: &TrashBin,
+    writer: Option<&WriterHandle>,
 ) -> Result<bool> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     let mut line = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+    BufReader::new(stream.try_clone()?)
+        .take(MAX_REQUEST_BYTES)
+        .read_line(&mut line)?;
+    if line.is_empty() || !line.ends_with('\n') {
+        write_response(
+            &mut stream,
+            &Response::error(ErrorKind::Other, "invalid or oversized local request"),
+        )?;
+        return Ok(false);
+    }
     let wire: WireRequest = serde_json::from_str(&line)?;
     if wire.token != token {
         write_response(
@@ -446,6 +629,7 @@ pub(crate) fn handle_client(
             index,
             health,
             trash,
+            writer,
         },
     )?;
     write_response(&mut stream, &outcome.response)?;
@@ -470,6 +654,34 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("flashfind-{label}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn writer_command_indexes_roots_and_replies() {
+        let root = watcher_test_root("writer-command-test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("commanded.txt"), "x").unwrap();
+        let mut index = Index::open(":memory:").unwrap();
+        let (handle, receiver) = writer_channel();
+        let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
+        handle
+            .sender
+            .send(WriterCommand::Index {
+                roots: vec![root.clone()],
+                reply: reply_sender,
+            })
+            .unwrap();
+        drain_writer_commands(&receiver, &mut index);
+        let stats = reply_receiver.recv().unwrap().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].path, root);
+        assert!(stats[0].indexed >= 2);
+        assert!(index
+            .search("commanded", 10)
+            .unwrap()
+            .iter()
+            .any(|result| result.path.ends_with("commanded.txt")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -3,12 +3,14 @@
 use anyhow::{bail, Result};
 use rusqlite::Connection;
 
+use super::search::fold;
+
 /// Current on-disk schema revision, tracked via `PRAGMA user_version`.
 ///
 /// Bump this whenever `initialize` or a migration changes the layout, and add
 /// a matching step below. Stamping the version lets an already-current index
 /// skip the shape inspection on every open.
-pub(super) const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 2;
 
 /// Creates the schema when absent, then applies pending migrations.
 ///
@@ -48,17 +50,55 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
             END;
             "#,
     )?;
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         bail!(
             "index schema version {version} is newer than this FlashFind build supports \
              ({SCHEMA_VERSION}); upgrade FlashFind instead of downgrading the index"
         );
     }
-    if version < SCHEMA_VERSION {
+    if version < 1 {
         migrate_compact_schema(connection)?;
-        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        connection.pragma_update(None, "user_version", 1)?;
+        version = 1;
     }
+    if version < 2 {
+        normalize_folded_names(connection)?;
+        connection.pragma_update(None, "user_version", 2)?;
+    }
+    Ok(())
+}
+
+/// Recomputes every stored folded name with the current Unicode pipeline
+/// (NFC composition + lowercase). Schema v1 was built with lowercase only, so
+/// macOS NFD names and decomposed Latin input could disagree with queries.
+fn normalize_folded_names(connection: &mut Connection) -> Result<()> {
+    let rows = {
+        let mut statement = connection.prepare("SELECT id, name, name_folded FROM files")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let transaction = connection.transaction()?;
+    {
+        let mut update = transaction.prepare("UPDATE files SET name_folded = ?1 WHERE id = ?2")?;
+        for (id, name, current) in rows {
+            let folded = fold(&name);
+            // Most names are already canonical; updating them would needlessly
+            // rewrite every FTS row and grow the WAL during upgrade.
+            if folded != current {
+                update.execute(rusqlite::params![folded, id])?;
+            }
+        }
+    }
+    transaction.commit()?;
     Ok(())
 }
 

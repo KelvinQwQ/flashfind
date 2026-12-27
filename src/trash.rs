@@ -13,6 +13,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,30 +33,47 @@ pub struct TrashedEntry {
 pub struct TrashBin {
     root: PathBuf,
     journal: PathBuf,
-    lock: Mutex<()>,
+    process_lock: Mutex<()>,
+    journal_lock: fs::File,
 }
 
 impl TrashBin {
     /// Opens the per-user trash under the application data directory.
     pub fn open_default() -> Result<Self> {
-        Self::open(crate::data_dir()?.join("trash"))
+        Self::open(crate::ensure_data_dir()?.join("trash"))
     }
 
     /// Opens (and creates) a trash rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        fs::create_dir_all(root.join("files"))
-            .with_context(|| format!("could not create trash directory {}", root.display()))?;
+        crate::ensure_private_dir(&root)?;
+        crate::ensure_private_dir(&root.join("files"))?;
+        let journal_lock = open_lock_file(&root.join("journal.lock"))?;
         Ok(Self {
             journal: root.join("journal.json"),
             root,
-            lock: Mutex::new(()),
+            process_lock: Mutex::new(()),
+            journal_lock,
         })
+    }
+
+    /// Serializes access across threads and across processes (CLI + daemon).
+    fn locked<T>(&self, action: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let _guard = self.process_lock.lock().expect("trash lock poisoned");
+        self.journal_lock
+            .lock()
+            .with_context(|| format!("could not lock trash {}", self.root.display()))?;
+        let result = action(self);
+        let _ = self.journal_lock.unlock();
+        result
     }
 
     /// Moves `path` into the trash and returns its journal entry.
     pub fn trash(&self, path: &Path) -> Result<TrashedEntry> {
-        let _guard = self.lock.lock().expect("trash lock poisoned");
+        self.locked(|bin| bin.trash_locked(path))
+    }
+
+    fn trash_locked(&self, path: &Path) -> Result<TrashedEntry> {
         let path = absolute(path)?;
         let mut entries = read_journal(&self.journal)?;
         let id = self.unique_id(&entries);
@@ -77,7 +95,10 @@ impl TrashBin {
 
     /// Restores the newest entry, or a specific entry when `id` is given.
     pub fn restore(&self, id: Option<&str>) -> Result<TrashedEntry> {
-        let _guard = self.lock.lock().expect("trash lock poisoned");
+        self.locked(|bin| bin.restore_locked(id))
+    }
+
+    fn restore_locked(&self, id: Option<&str>) -> Result<TrashedEntry> {
         let mut entries = read_journal(&self.journal)?;
         let index = match id {
             Some(id) => entries
@@ -87,7 +108,7 @@ impl TrashBin {
             None => entries.len().checked_sub(1).context("trash is empty")?,
         };
         let entry = entries[index].clone();
-        if entry.original.exists() {
+        if entry.original.exists() || fs::symlink_metadata(&entry.original).is_ok() {
             bail!(
                 "cannot restore {}: destination already exists",
                 entry.original.display()
@@ -104,7 +125,10 @@ impl TrashBin {
 
     /// Lists active entries, newest first.
     pub fn list(&self) -> Result<Vec<TrashedEntry>> {
-        let _guard = self.lock.lock().expect("trash lock poisoned");
+        self.locked(|bin| bin.list_locked())
+    }
+
+    fn list_locked(&self) -> Result<Vec<TrashedEntry>> {
         let mut entries = read_journal(&self.journal)?;
         entries.reverse();
         Ok(entries)
@@ -112,16 +136,27 @@ impl TrashBin {
 
     /// Permanently deletes every trashed entry and returns how many were freed.
     pub fn purge(&self) -> Result<usize> {
-        let _guard = self.lock.lock().expect("trash lock poisoned");
+        self.locked(|bin| bin.purge_locked())
+    }
+
+    fn purge_locked(&self) -> Result<usize> {
         let entries = read_journal(&self.journal)?;
         let mut removed = 0;
-        for entry in &entries {
+        let mut remaining = Vec::new();
+        for entry in entries {
             let stored = self.files_dir().join(&entry.id);
-            if stored.exists() && crate::platform::delete_path(&stored).is_ok() {
-                removed += 1;
+            if fs::symlink_metadata(&stored).is_err() {
+                // The stored copy is already gone; there is nothing to purge.
+                continue;
+            }
+            match crate::platform::delete_path(&stored) {
+                Ok(()) => removed += 1,
+                Err(_) => remaining.push(entry),
             }
         }
-        write_journal(&self.journal, &[])?;
+        // Keep entries whose files could not be deleted so purge never loses
+        // the record of content that still exists on disk.
+        write_journal(&self.journal, &remaining)?;
         Ok(removed)
     }
 
@@ -168,11 +203,53 @@ fn read_journal(path: &Path) -> Result<Vec<TrashedEntry>> {
 }
 
 fn write_journal(path: &Path, entries: &[TrashedEntry]) -> Result<()> {
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(entries)?)
-        .with_context(|| format!("could not write {}", temporary.display()))?;
-    fs::rename(&temporary, path)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = path.with_extension(format!("json.tmp.{}.{nonce}", std::process::id()));
+    let write = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .with_context(|| format!("could not write {}", temporary.display()))?;
+        file.write_all(&serde_json::to_vec_pretty(entries)?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write?;
+    // Make the rename durable on Unix; failure here is not fatal for the
+    // journal contents themselves.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
     Ok(())
+}
+
+fn open_lock_file(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("could not open trash lock {}", path.display()))
 }
 
 /// Moves a path, falling back to copy+delete across filesystem boundaries.
@@ -189,7 +266,11 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
 
 fn copy_then_remove(from: &Path, to: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(from)?;
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        recreate_symlink(from, to)?;
+        fs::remove_file(from)?;
+    } else if file_type.is_dir() {
         copy_dir(from, to)?;
         fs::remove_dir_all(from)?;
     } else {
@@ -204,12 +285,31 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
+        } else if file_type.is_symlink() {
+            recreate_symlink(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn recreate_symlink(from: &Path, to: &Path) -> Result<()> {
+    let target = fs::read_link(from)?;
+    std::os::unix::fs::symlink(&target, to)
+        .with_context(|| format!("could not recreate symlink {}", to.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn recreate_symlink(from: &Path, to: &Path) -> Result<()> {
+    // Windows symlink creation needs extra privileges; preserve the content
+    // rather than failing the whole trash operation.
+    fs::copy(from, to)?;
     Ok(())
 }
 
@@ -307,6 +407,29 @@ mod tests {
         bin.trash(&file).unwrap();
         assert_eq!(bin.purge().unwrap(), 1);
         assert!(bin.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_preserves_symlinks() {
+        let work = fixture("symlink-copy");
+        let from = work.join("from");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("target.txt"), "payload").unwrap();
+        std::os::unix::fs::symlink("target.txt", from.join("link")).unwrap();
+        let to = work.join("to");
+        copy_dir(&from, &to).unwrap();
+        let link = to.join("link");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("target.txt"));
+        assert_eq!(
+            fs::read_to_string(to.join("target.txt")).unwrap(),
+            "payload"
+        );
         let _ = fs::remove_dir_all(work);
     }
 

@@ -1,7 +1,7 @@
 //! Daemon lifecycle: pid/endpoint files, log rotation, and start/stop/status.
 
 use anyhow::{bail, Context, Result};
-use flashfind::data_dir;
+use flashfind::ensure_data_dir;
 use flashfind::protocol::{Request, Response, WatcherHealth, IPC_PROTOCOL_VERSION};
 use std::fs;
 use std::fs::OpenOptions;
@@ -23,22 +23,66 @@ pub(crate) struct DaemonPidFile {
     endpoint_path: PathBuf,
 }
 
+/// Held for the lifetime of a foreground daemon; prevents two daemons from
+/// serving and writing the same data directory.
+pub(crate) struct DaemonInstanceLock {
+    _file: fs::File,
+}
+
+pub(crate) fn acquire_daemon_lock() -> Result<DaemonInstanceLock> {
+    let directory = ensure_data_dir()?;
+    let path = directory.join("daemon.lock");
+    let file = open_private_file(&path, false)?;
+    if let Err(error) = file.try_lock() {
+        bail!(
+            "another FlashFind daemon is already running for {} ({error})",
+            directory.display()
+        );
+    }
+    Ok(DaemonInstanceLock { _file: file })
+}
+
+fn open_private_file(path: &Path, truncate: bool) -> Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    if truncate {
+        options.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    let mut file = open_private_file(path, true)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
 impl DaemonPidFile {
     pub(crate) fn create(endpoint: std::net::SocketAddr) -> Result<Self> {
-        let directory = data_dir()?;
-        fs::create_dir_all(&directory)?;
+        let directory = ensure_data_dir()?;
         let pid_path = directory.join(DAEMON_PID_NAME);
         let endpoint_path = directory.join(DAEMON_ENDPOINT_NAME);
         let temporary_endpoint =
             directory.join(format!("{DAEMON_ENDPOINT_NAME}.{}", std::process::id()));
-        fs::write(&pid_path, std::process::id().to_string())?;
-        fs::write(&temporary_endpoint, endpoint.to_string())?;
-        fs::rename(&temporary_endpoint, &endpoint_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600))?;
-            fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600))?;
+        write_private(&pid_path, &std::process::id().to_string())?;
+        write_private(&temporary_endpoint, &endpoint.to_string())?;
+        if let Err(error) = fs::rename(&temporary_endpoint, &endpoint_path) {
+            let _ = fs::remove_file(&temporary_endpoint);
+            return Err(error).context("could not publish daemon endpoint");
         }
         Ok(Self {
             pid_path,
@@ -164,13 +208,17 @@ pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {
         Err(_) => {}
     }
     let executable = std::env::current_exe().context("could not locate FlashFind executable")?;
-    let directory = data_dir()?;
-    fs::create_dir_all(&directory)?;
+    let directory = ensure_data_dir()?;
     let log_path = directory.join(DAEMON_LOG_NAME);
     rotate_daemon_log(&log_path)?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_options = OpenOptions::new();
+    log_options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_options.mode(0o600);
+    }
+    let log = log_options
         .open(&log_path)
         .with_context(|| format!("could not open daemon log {}", log_path.display()))?;
     let mut command = ProcessCommand::new(executable);
@@ -190,7 +238,7 @@ pub(crate) fn start_daemon(roots: &[PathBuf], wait_ready: bool) -> Result<()> {
         if let Ok((protocol, version, watcher)) = daemon_status_response() {
             if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") {
                 match watcher.state.as_str() {
-                    "healthy" => {
+                    "healthy" | "degraded" => {
                         println!("FlashFind daemon started (log: {})", log_path.display());
                         return Ok(());
                     }

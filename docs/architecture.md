@@ -53,18 +53,26 @@ A few invariants keep the split from decaying:
   length predicate) from *exact verification* in Rust, so the index never
   changes the meaning of a query.
 - A query is parsed into an `And`/`Or` AST and evaluated over per-term result
-  sets ranked by how many terms matched.
+  sets ranked by match quality (exact name > prefix > substring; `And` sums the
+  quality of matched terms, `Or` keeps the best).
 - The ranked window is memoized per connection and invalidated by SQLite's
   `PRAGMA data_version` (a commit by the daemon writer) or by a local write.
-  The first page computes only its window; the first page beyond it fills the
-  whole allowed window once, so subsequent pages are a slice rather than a
-  deepening recomputation.
+  Candidate retrieval uses a fixed window independent of the requested page,
+  so the first page and every later page are slices of the same ordering.
 
 ## Consistency
 
 - Ordinary file events are coalesced and written per root in one SQLite transaction.
 - Directory events refresh only the affected subtree.
 - Kernel overflow or user-space queue pressure causes a full root recovery, not silent event loss.
+- If a native watch cannot be established (for example inotify watch exhaustion), the daemon enters `degraded`, retries the watch, and rescans that root every 60 seconds instead of failing.
+- `flashfind index` runs on the daemon's single writer thread when a compatible daemon is active; a root already populated by another client is watched without a duplicate rebuild.
+- The daemon holds an exclusive lock on `daemon.lock`, so concurrent starts cannot create two writers for one data directory.
+- The daemon data directory (`0700`) and its endpoint/token/PID/log/lock files (`0600`) are private to the current user. Requests larger than 64 KiB are rejected.
+- Non-UTF-8 paths are skipped during indexing rather than stored as lossy aliases.
+- Schema v2 stores NFC-normalized, lowercased names so macOS NFD filenames match NFC queries.
+- Search results rank exact names over prefix matches over inner substrings; AND queries sum term quality. Ranking uses a fixed candidate window so pagination slices one deterministic order.
+- Trash journal updates take an advisory file lock (CLI and daemon safe), use a unique temporary file with `sync_all`, and preserve symlinks when moving across filesystems.
 - The daemon data directory is excluded from watcher updates and default-root traversal.
 - Large scans use bounded channels to avoid unbounded path accumulation.
 

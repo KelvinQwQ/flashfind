@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::cli::MAX_SEARCH_LIMIT;
+use crate::daemon::WriterHandle;
 
 /// Result of one authenticated request.
 pub(crate) struct Outcome {
@@ -31,6 +32,7 @@ pub(crate) struct Context<'a> {
     pub(crate) index: &'a Index,
     pub(crate) health: &'a Arc<Mutex<WatcherHealth>>,
     pub(crate) trash: &'a TrashBin,
+    pub(crate) writer: Option<&'a WriterHandle>,
 }
 
 /// Executes a request against the index, watcher health, and trash.
@@ -42,6 +44,7 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
         index,
         health,
         trash,
+        writer,
     } = context;
     let response = match request {
         Request::Ping => Response::Pong,
@@ -75,6 +78,16 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
                 }
             }
         }
+        Request::Index { roots } => match writer {
+            Some(writer) => {
+                let roots = roots.into_iter().map(std::path::PathBuf::from).collect();
+                match writer.index_roots(roots) {
+                    Ok(stats) => Response::Indexed(stats),
+                    Err(error) => Response::error(ErrorKind::Io, error.to_string()),
+                }
+            }
+            None => Response::error(ErrorKind::Internal, "index writer is unavailable"),
+        },
         Request::Delete { path } => match trash.trash(Path::new(&path)) {
             Ok(_) => Response::Ok("moved to trash (Ctrl-Z to undo)".into()),
             Err(error) => Response::error(ErrorKind::Io, error.to_string()),
@@ -83,7 +96,23 @@ pub(crate) fn execute(request: Request, context: Context<'_>) -> Result<Outcome>
             Ok(entry) => Response::Ok(format!("restored {}", entry.original.display())),
             Err(error) => Response::error(ErrorKind::Io, error.to_string()),
         },
-        Request::Rename { from, to } => operation(fs::rename(&from, &to), "renamed"),
+        Request::Rename { from, to } => {
+            let from_path = Path::new(&from);
+            let to_path = Path::new(&to);
+            if from_path != to_path && fs::symlink_metadata(to_path).is_ok() {
+                // Refuse silent replacement of an existing entry (Unix rename
+                // would overwrite it atomically, destroying the destination).
+                Response::error(
+                    ErrorKind::Io,
+                    format!("destination already exists: {}", to_path.display()),
+                )
+            } else {
+                // shortcut: existence check is not atomic against a concurrent
+                // writer creating `to`; use renameat2(RENAME_NOREPLACE) if the
+                // daemon ever accepts untrusted concurrent renames.
+                operation(fs::rename(&from, &to), "renamed")
+            }
+        }
         Request::Open { path } => operation(open_path(Path::new(&path)), "opened"),
         Request::OpenParent { path } => operation(
             open_parent_path(Path::new(&path)),
@@ -148,6 +177,7 @@ mod tests {
                 index,
                 health,
                 trash,
+                writer: None,
             },
         )
         .unwrap()
@@ -205,6 +235,7 @@ mod tests {
                 index: &index,
                 health: &health,
                 trash: &trash,
+                writer: None,
             },
         )
         .unwrap();
@@ -217,12 +248,42 @@ mod tests {
                 index: &index,
                 health: &health,
                 trash: &trash,
+                writer: None,
             },
         )
         .unwrap();
         assert!(matches!(undone.response, Response::Ok(_)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "payload");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_refuses_to_overwrite_an_existing_destination() {
+        let dir = fixture("rename-conflict");
+        let index = Index::open(":memory:").unwrap();
+        let health = health();
+        let trash = TrashBin::open(dir.join("trash")).unwrap();
+        let source = dir.join("source.txt");
+        let destination = dir.join("existing.txt");
+        fs::write(&source, "source").unwrap();
+        fs::write(&destination, "keep me").unwrap();
+        let outcome = execute(
+            Request::Rename {
+                from: source.to_string_lossy().into_owned(),
+                to: destination.to_string_lossy().into_owned(),
+            },
+            Context {
+                index: &index,
+                health: &health,
+                trash: &trash,
+                writer: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome.response, Response::Error(_)));
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "keep me");
+        assert!(source.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -237,6 +298,7 @@ mod tests {
                 index: &index,
                 health: &health,
                 trash: &trash,
+                writer: None,
             },
         )
         .unwrap();

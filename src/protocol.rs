@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::{SearchPage, SearchResult, SortKey};
+use crate::index::{IndexedRootStats, SearchPage, SearchResult, SortKey};
 
 /// Bumped whenever the wire format changes incompatibly.
-pub const IPC_PROTOCOL_VERSION: u16 = 8;
+pub const IPC_PROTOCOL_VERSION: u16 = 9;
 
 #[derive(Serialize, Deserialize)]
 pub struct WireRequest {
@@ -23,6 +23,10 @@ pub enum Request {
         limit: usize,
         #[serde(default)]
         sort: SortKey,
+    },
+    /// Rebuild one or more roots through the daemon's writer thread.
+    Index {
+        roots: Vec<String>,
     },
     Delete {
         path: String,
@@ -162,6 +166,7 @@ pub enum Response {
         watcher: WatcherHealth,
     },
     Results(SearchReply),
+    Indexed(Vec<IndexedRootStats>),
     Ok(String),
     Error(ProtocolError),
 }
@@ -249,7 +254,7 @@ mod tests {
     fn status_response_round_trips() {
         let response = Response::Status {
             protocol: IPC_PROTOCOL_VERSION,
-            version: "0.1.16".into(),
+            version: "0.1.17".into(),
             watcher: WatcherHealth {
                 state: "healthy".into(),
                 watched_roots: 1,
@@ -262,5 +267,29 @@ mod tests {
             back,
             Response::Status { protocol, .. } if protocol == IPC_PROTOCOL_VERSION
         ));
+    }
+
+    #[test]
+    fn index_request_and_reply_round_trip() {
+        let wire = WireRequest {
+            token: "t".into(),
+            request: Request::Index {
+                roots: vec!["/tmp/a".into()],
+            },
+        };
+        let json = serde_json::to_string(&wire).unwrap();
+        let back: WireRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back.request, Request::Index { roots } if roots == ["/tmp/a"]));
+
+        let reply = Response::Indexed(vec![crate::index::IndexedRootStats {
+            path: "/tmp/a".into(),
+            indexed: 3,
+            skipped: 1,
+        }]);
+        let json = serde_json::to_string(&reply).unwrap();
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert!(
+            matches!(back, Response::Indexed(stats) if stats.len() == 1 && stats[0].indexed == 3)
+        );
     }
 }

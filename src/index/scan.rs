@@ -1,6 +1,6 @@
 //! Bulk root indexing and incremental refresh after filesystem events.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::WalkBuilder;
 use rusqlite::{params, Transaction};
@@ -17,12 +17,12 @@ impl Index {
     /// inaccessible children are skipped rather than aborting the whole index.
     pub fn index_root(&mut self, root: impl AsRef<Path>) -> Result<IndexStats> {
         self.invalidate_page_cache();
-        let root = absolute_normalized(root.as_ref())?;
-        if !root.is_dir() {
-            bail!("index root is not a directory: {}", root.display());
-        }
+        let root = canonical_root(root.as_ref())?;
         self.ensure_root_is_nonoverlapping(&root)?;
-        let root_text = path_text(&root);
+        let root_text = root
+            .to_str()
+            .context("index root path is not valid UTF-8")?
+            .to_owned();
         self.connection.execute(
             "INSERT OR IGNORE INTO roots(root, added) VALUES (?1, ?2)",
             params![root_text, unix_seconds(SystemTime::now())],
@@ -71,7 +71,9 @@ impl Index {
     /// removal within its reconciliation interval and drops the native watch.
     pub fn remove_root(&mut self, root: impl AsRef<Path>) -> Result<bool> {
         self.invalidate_page_cache();
-        let root = path_text(&absolute_normalized(root.as_ref())?);
+        let absolute = absolute_normalized(root.as_ref())?;
+        let resolved = fs::canonicalize(&absolute).unwrap_or(absolute);
+        let root = path_text(&resolved);
         let transaction = self.connection.transaction()?;
         let existed: bool = transaction.query_row(
             "SELECT EXISTS (SELECT 1 FROM roots WHERE root = ?1)",
@@ -108,7 +110,8 @@ impl Index {
             let mut insert = transaction.prepare_cached(INSERT_SQL)?;
             for path in paths {
                 match insert_path(&mut insert, &path, root) {
-                    Ok(()) => stats.indexed += 1,
+                    Ok(true) => stats.indexed += 1,
+                    Ok(false) => stats.skipped += 1,
                     Err(error) if is_skippable_filesystem_error(&error) => stats.skipped += 1,
                     // Database/schema failures are never silently counted as
                     // inaccessible files: that would produce a false-success
@@ -132,7 +135,10 @@ impl Index {
     /// Whether `path` was indexed as a directory before an event. This lets the
     /// watcher distinguish a removed directory (no longer on disk) from a file.
     pub fn is_indexed_directory(&self, path: impl AsRef<Path>) -> Result<bool> {
-        let path = path_text(&absolute_normalized(path.as_ref())?);
+        let path = absolute_normalized(path.as_ref())?;
+        let Some(path) = path.to_str() else {
+            return Ok(false);
+        };
         Ok(self
             .connection
             .query_row(
@@ -149,9 +155,12 @@ impl Index {
         let path = absolute_normalized(path.as_ref())?;
         let root_path = absolute_normalized(root.as_ref())?;
         let root = path_text(&root_path);
+        let Some(path_text_value) = path.to_str().map(str::to_owned) else {
+            return Ok(());
+        };
         let overrides = self.overrides_for(&root_path)?;
         let transaction = self.connection.transaction()?;
-        remove_exact_path(&transaction, &path_text(&path))?;
+        remove_exact_path(&transaction, &path_text_value)?;
         if path.exists() && !is_excluded(overrides.as_ref(), &path) {
             let mut insert = transaction.prepare_cached(INSERT_SQL)?;
             if let Err(error) = insert_path(&mut insert, &path, &root) {
@@ -179,7 +188,10 @@ impl Index {
         let mut insert = transaction.prepare_cached(INSERT_SQL)?;
         for path in paths {
             let path = absolute_normalized(&path)?;
-            remove_exact_path(&transaction, &path_text(&path))?;
+            let Some(path_text_value) = path.to_str().map(str::to_owned) else {
+                continue;
+            };
+            remove_exact_path(&transaction, &path_text_value)?;
             if path.exists() && !is_excluded(overrides.as_ref(), &path) {
                 if let Err(error) = insert_path(&mut insert, &path, &root) {
                     if !is_skippable_filesystem_error(&error) {
@@ -208,7 +220,9 @@ impl Index {
         let path = absolute_normalized(path.as_ref())?;
         let root_path = absolute_normalized(root.as_ref())?;
         let root = path_text(&root_path);
-        let path_text = path_text(&path);
+        let Some(path_text) = path.to_str().map(str::to_owned) else {
+            return Ok(IndexStats::default());
+        };
         let overrides = self.overrides_for(&root_path)?;
         if !path.is_dir() || is_excluded(overrides.as_ref(), &path) {
             let transaction = self.connection.transaction()?;
@@ -266,7 +280,8 @@ impl Index {
             let mut insert = transaction.prepare_cached(INSERT_SQL)?;
             for path in paths {
                 match insert_path(&mut insert, &path, root) {
-                    Ok(()) => stats.indexed += 1,
+                    Ok(true) => stats.indexed += 1,
+                    Ok(false) => stats.skipped += 1,
                     Err(error) if is_skippable_filesystem_error(&error) => stats.skipped += 1,
                     Err(error) => {
                         return Err(error.context(format!("could not refresh {}", path.display())))
@@ -345,17 +360,23 @@ fn insert_path(
     statement: &mut rusqlite::CachedStatement<'_>,
     path: &Path,
     root: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    // Paths outside valid UTF-8 cannot cross the JSON/text wire format. Skip
+    // them rather than storing a lossy `�` alias that could collide with a
+    // real file or send destructive operations to the wrong path.
+    let Some(path_text_value) = path.to_str() else {
+        return Ok(false);
+    };
     let metadata = fs::symlink_metadata(path)?;
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path_text(path));
-    let path = path_text(path);
+        .and_then(|name| name.to_str())
+        .unwrap_or(path_text_value)
+        .to_owned();
     let kind = Kind::from_metadata(&metadata);
     let modified = metadata.modified().ok().and_then(unix_seconds);
     statement.execute(params![
-        path,
+        path_text_value,
         name,
         fold(&name),
         kind.as_str(),
@@ -363,7 +384,23 @@ fn insert_path(
         modified,
         root,
     ])?;
-    Ok(())
+    Ok(true)
+}
+
+fn canonical_root(path: &Path) -> Result<PathBuf> {
+    let absolute = absolute_normalized(path)?;
+    if !absolute.is_dir() {
+        bail!("index root is not a directory: {}", absolute.display());
+    }
+    let canonical = fs::canonicalize(&absolute)
+        .with_context(|| format!("could not resolve index root {}", absolute.display()))?;
+    if canonical.to_str().is_none() {
+        bail!(
+            "index root path is not valid UTF-8: {}",
+            canonical.display()
+        );
+    }
+    Ok(canonical)
 }
 
 fn absolute_normalized(path: &Path) -> Result<PathBuf> {

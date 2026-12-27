@@ -57,12 +57,13 @@ TUI / CLI ──数据目录私有回环 endpoint + 随机令牌──► flashf
                                   ignore 并行初始扫描
 ```
 
-- **后台守护进程**：后台独占索引写入及原生通知监听（Windows ReadDirectoryChangesW / macOS FSEvents / Linux inotify，由 `notify` 统一适配）。首次 TUI/CLI 查询会自动拉起它；首次运行默认索引用户主目录。
-- **TUI**：不扫描、不写数据库；只发送查询和文件操作请求。按键输入经 45ms 去抖，避免每个字符都发请求。
-- **存储与并发**：SQLite WAL + `synchronous=NORMAL`。监听写入不会阻塞 TUI 读取；根目录重建在单一事务内完成，读取方要么看到旧索引，要么看到完整新索引。
-- **搜索**：路径做 Unicode 小写折叠，并以安全 ASCII 编码的 Unicode 三元组存入 SQLite FTS5；FTS 快速缩小候选集，Rust 精确校验子串。`&` 运算使用候选集交集，`|` 使用并集。
-- **安全与隔离**：daemon 每次在 `127.0.0.1` 的随机端口监听，并将 endpoint 以 `0600` 权限存于应用数据目录；IPC 同时需要 256-bit 随机令牌。不同 `XDG_DATA_HOME` 使用独立 endpoint、索引和 daemon。删除/重命名仍受当前用户原有的文件系统权限限制。
-- **监听健壮性**：普通文件事件采用单路径增量更新；目录创建、删除、改名仅替换受影响子树，避免重扫无关的大 root。SQLite 数据目录事件会被忽略；notify/inotify 报告事件溢出时才对 root 执行兜底重建。
+- **后台守护进程**：后台独占索引写入及原生通知监听（Windows ReadDirectoryChangesW / macOS FSEvents / Linux inotify，由 `notify` 统一适配）。首次 TUI/CLI 查询会自动拉起它；首次运行默认索引用户主目录。每个数据目录有独立进程锁，重复启动的 daemon 会直接退出。
+- **TUI**：不扫描、不写数据库；只发送查询和文件操作请求。按键输入经 110ms 去抖，避免每个字符都发请求。
+- **存储与并发**：SQLite WAL + `synchronous=NORMAL`。监听写入不会阻塞 TUI 读取；根目录重建在单一事务内完成，读取方要么看到旧索引，要么看到完整新索引。daemon 运行时，`flashfind index` 也通过 IPC 交给唯一的 writer 线程执行。
+- **搜索**：条目名称先做 NFC 规范化及 Unicode 小写折叠，再由 SQLite FTS5 `trigram` 索引缩小候选集，Rust 精确校验并打分（完整名称 > 前缀 > 子串；多词累加）。`&` 运算使用候选集交集，`|` 使用并集。排序在固定候选窗口内计算，因此分页和 TUI 继续加载使用同一排序。
+- **安全与隔离**：应用数据目录以 `0700` 创建，endpoint、token、PID、日志和锁文件以 `0600` 原子创建；daemon 每次在 `127.0.0.1` 的随机端口监听，IPC 同时需要 256-bit 随机令牌，并限制单个请求不超过 64 KiB。不同 `XDG_DATA_HOME` 使用独立 endpoint、索引和 daemon。删除/重命名仍受当前用户原有的文件系统权限限制。
+- **监听健壮性**：普通文件事件采用单路径增量更新；目录创建、删除、改名仅替换受影响子树，避免重扫无关的大 root。SQLite 数据目录事件会被忽略；notify/inotify 报告事件溢出时才对 root 执行兜底重建。若 inotify 配额不足，状态显示 `degraded` 并每 60 秒重扫未监视的 root，而不是停止整个 daemon。
+- **路径限制**：协议与索引使用 UTF-8 路径；非 UTF-8 文件名会在扫描时计入 `skipped`，不会以 lossy 方式错误存储。
 
 ## 构建
 
@@ -130,6 +131,8 @@ invoice | receipt      # OR
 
 `&` 的优先级高于 `|`，括号可显式覆盖优先级。没有通配符的词按“包含”匹配；带 `*` 或 `?` 的词按完整**条目名称**的 glob 匹配。目录名命中时只返回该目录，绝不会因为父目录命中而返回其所有子文件。短关键词、`*`、`?` 等纯通配符也是合法的实时查询：后台会根据模式选取 FTS 三元组、受限 LIKE 或最小长度筛选，并始终限制候选数；非法表达式会在状态栏提示，不会让 TUI 退出。
 
+相关度排序优先完整名称，其次前缀，再其次子串；带 `&` 的查询累加各词得分。为保证分页稳定，排序在固定候选窗口内计算（每个词最多 40,000 个候选，结果窗口 10,001）；`--sort size`/`modified` 也只对该窗口内的匹配生效，不会扫描整库求全局最大/最新文件。
+
 | 按键 | 操作 |
 |---|---|
 | `↑` / `↓`、`PageUp` / `PageDown` | 选择结果 |
@@ -138,7 +141,7 @@ invoice | receipt      # OR
 | `F2` | 重命名（预填文件名，也可输入完整路径） |
 | `Delete` | 移入回收站，随后需 `y` 或 `Enter` 确认 |
 | `Ctrl-Z` | 撤销最近一次删除（从回收站恢复） |
-| `Ctrl-S` | 切换排序：相关度 → 名称 → 大小 → 时间 |
+| `Ctrl-S` | 切换排序：相关度 → 名称（按条目文件名）→ 大小 → 时间 |
 | `Backspace` / `Ctrl-H` | 删除一个完整 Unicode 字素（中文、emoji 也不会被截断） |
 | `Esc` / `Ctrl-C` | 退出 TUI；后台服务继续运行 |
 
@@ -174,7 +177,7 @@ flashfind search 'report & quarterly'
 flashfind search report --limit 10000
 flashfind search report --limit 1000 --offset 1000
 flashfind search report --json          # 结构化输出，便于脚本消费
-flashfind search report --sort size     # 排序：relevance|name|size|modified
+flashfind search report --sort size     # 排序：relevance|name（文件名）|size|modified
 
 # 通过服务执行文件操作（与 TUI 语义一致；delete 可恢复）
 flashfind open ~/Documents/report.pdf
@@ -192,7 +195,7 @@ flashfind trash restore [id]
 flashfind trash purge
 ```
 
-TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。`flashfind index <新目录>` 后，已运行的 daemon 最多在约 2 秒内发现该 root、建立原生监听，无需手动重启；`flashfind roots remove <目录>` 后同样在约 2 秒内停止监听。若希望登录时服务已就绪，可由系统登录项启动：
+TUI 和 `search` 会尝试连接服务；若不存在便在当前用户会话中后台执行等价于 `flashfind daemon start` 的操作。后台服务输出追加到 `daemon.log`，可通过 `flashfind daemon logs` 查看；`status` 会显示运行状态、PID、协议、版本及日志位置。TUI 首屏加载 200 条以保持流畅；选择项接近列表末尾时会自动继续加载，不存在 200 条总上限。daemon 运行时，`flashfind index` 通过 IPC 在唯一的 writer 线程中重建 root（避免与监听写入并发），随后最多约 2 秒内建立监听；`flashfind roots remove <目录>` 后同样在约 2 秒内停止监听。`rename` 会拒绝覆盖已存在的目标路径，避免静默丢失目标文件。若希望登录时服务已就绪，可由系统登录项启动：
 
 - **Linux systemd user unit**：`ExecStart=/绝对路径/flashfind daemon run`，执行 `systemctl --user enable --now flashfind`。
 - **macOS LaunchAgent**：启动命令为 `/绝对路径/flashfind daemon run`。

@@ -2,6 +2,33 @@
 
 All notable changes to FlashFind are documented in this file.
 
+## [0.1.17] - 2026-12-27
+
+### Security
+
+- Create the application data directory with `0700` permissions and create endpoint, token, PID, log, lock and trash-journal files with `0600` from the start, closing the world-readable window and protecting the index from other local users.
+- Limit IPC request lines to 64 KiB and bound oversize handling before authentication.
+
+### Fixed
+
+- Refuse `rename` when the destination already exists instead of silently replacing it.
+- Enforce a single daemon per data directory with an exclusive `daemon.lock`.
+- Route `flashfind index` through the daemon writer when a daemon is running; the daemon no longer rebuilds roots that already contain entries, removing duplicate full scans and concurrent writers.
+- Restore relevance ordering: exact names rank above prefix matches above substrings, and AND queries sum per-term quality instead of discarding term scores.
+- Make paged searches deterministic using a fixed candidate window, so TUI "load more" and `--offset` pages cannot shift or duplicate rows.
+- Order FTS candidates by rank instead of unspecified row order.
+- Sort `name` results by entry file name (case-folded) rather than full path.
+- Normalize names to NFC in addition to lowercasing, with schema v2 migration, so NFD filenames (macOS) match NFC queries.
+- Skip non-UTF-8 paths instead of storing lossy aliases that could collide or target the wrong file; canonicalize index roots and reject overlapping/symlinked roots.
+- Serialize trash journal changes across processes with a file lock, write journals through a unique synced temporary file, preserve symlinks during cross-filesystem copies, and keep entries whose purge deletion fails.
+- Degrade gracefully when a native watch cannot be established: mark watcher `degraded`, retry the watch, and periodically rescan unwatched roots instead of stopping the index writer.
+
+### Changed
+
+- Raised the client IPC read timeout to 15 seconds (index commands may wait up to one hour) to accommodate slower searches and large rebuilds.
+- Bumped the IPC protocol to version 9 for the `Index` request/`Indexed` response.
+- Updated documentation for 110 ms TUI debounce, ranking, sorting window, watcher degradation, and privacy behavior.
+
 ## [0.1.16] - 2026-09-06
 
 ### Added

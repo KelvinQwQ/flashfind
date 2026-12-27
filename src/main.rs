@@ -8,7 +8,7 @@ mod tui;
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use flashfind::protocol::{Request, Response};
+use flashfind::protocol::{Request, Response, IPC_PROTOCOL_VERSION};
 use flashfind::trash::TrashBin;
 use flashfind::{default_roots, Index, SortKey};
 use std::path::PathBuf;
@@ -93,6 +93,38 @@ fn resolved_roots(explicit: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 fn run_index(roots: Vec<PathBuf>) -> Result<()> {
     let roots = resolved_roots(roots)?;
+    if daemon_is_listening() {
+        match send_request(Request::Status) {
+            Ok(Response::Status {
+                protocol, version, ..
+            }) if protocol == IPC_PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION") => {
+                let response = send_request(Request::Index {
+                    roots: roots.iter().cloned().map(path_text).collect(),
+                })?;
+                match response {
+                    Response::Indexed(stats) => {
+                        for stat in stats {
+                            println!(
+                                "{}: indexed {}, skipped {}",
+                                stat.path.display(),
+                                stat.indexed,
+                                stat.skipped
+                            );
+                        }
+                        let index = Index::open_default()?;
+                        println!("\nRegistered roots:");
+                        print_root_rows(&index)?;
+                        return Ok(());
+                    }
+                    Response::Error(error) => bail!("{}", error.message),
+                    _ => bail!("unexpected service response"),
+                }
+            }
+            _ => bail!(
+                "an incompatible FlashFind daemon is running; run `flashfind daemon restart` before indexing"
+            ),
+        }
+    }
     let mut index = Index::open_default()?;
     for root in roots {
         let stats = index.index_root(&root)?;

@@ -15,14 +15,11 @@ pub use query::QuerySyntaxError;
 mod tests;
 
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-use crate::{APP_NAME, APP_ORGANIZATION, APP_QUALIFIER};
 
 pub(crate) const SCAN_CHANNEL_CAPACITY: usize = 4_096;
 
@@ -83,6 +80,14 @@ pub struct IndexedRoot {
     pub entries: u64,
 }
 
+/// Result of rebuilding one root, returned to `flashfind index` clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedRootStats {
+    pub path: PathBuf,
+    pub indexed: u64,
+    pub skipped: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchPage {
     pub results: Vec<SearchResult>,
@@ -101,10 +106,11 @@ pub struct DatabaseStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SortKey {
-    /// Most matched query terms first, then path (default).
+    /// Most relevant matches first: exact name matches, then prefix matches,
+    /// then inner substrings, with matched-term score summed for AND queries.
     #[default]
     Relevance,
-    /// Path ascending.
+    /// Entry file name ascending (case-folded), then full path ascending.
     Name,
     /// Largest file first.
     Size,
@@ -145,14 +151,14 @@ impl Index {
     ///
     /// Exclusion patterns are loaded from the user configuration file.
     pub fn open_default() -> Result<Self> {
-        let dirs = ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
-            .context("could not determine an application data directory")?;
-        let data_dir = dirs.data_local_dir().to_path_buf();
-        fs::create_dir_all(&data_dir).context("could not create index directory")?;
+        let data_dir = crate::ensure_data_dir()?;
         let config = crate::config::load()?;
+        // Use the resolved path so watcher events, which report canonical
+        // paths, always match the excluded data directory.
+        let excluded_data_dir = fs::canonicalize(&data_dir).unwrap_or(data_dir);
         Self::open_with_excluded_data_dir(
-            data_dir.join("index.sqlite3"),
-            Some(data_dir),
+            excluded_data_dir.join("index.sqlite3"),
+            Some(excluded_data_dir),
             config.exclude,
         )
     }
